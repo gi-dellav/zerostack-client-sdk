@@ -35,6 +35,30 @@ fn print_does_not_mutate_the_callers_command() {
 }
 
 #[test]
+fn prompts_starting_with_a_dash_are_passed_verbatim() {
+    let dir = support::temp_dir();
+    let binary = support::stub(
+        dir.path(),
+        "zerostack-args",
+        r#"for arg in "$@"; do echo "arg=$arg"; done"#,
+    );
+    let command = Command::new(&binary).permission(PermissionMode::ReadOnly);
+
+    let out = Run::print(&command, "--not-a-flag").unwrap();
+    let lines: Vec<_> = out.stdout.lines().collect();
+    let separator = lines
+        .iter()
+        .position(|line| *line == "arg=--")
+        .expect("end-of-options separator must precede the prompt");
+    assert_eq!(
+        lines.get(separator + 1),
+        Some(&"arg=--not-a-flag"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
 fn print_reports_a_non_zero_exit_with_the_stderr_tail() {
     let dir = support::temp_dir();
     let command = stub_command(dir.path(), "echo boom >&2\nexit 7");
@@ -286,6 +310,29 @@ fn config_runs_the_resolved_configuration_mode() {
     let out = Run::config(&command).unwrap();
     assert_eq!(out.text, "config-text");
     assert_eq!(command.mode_flag(), zerostack_client_sdk::Mode::Interactive);
+}
+
+#[test]
+fn real_binary_accepts_a_dash_leading_prompt() {
+    let Some(binary) = support::real_binary() else {
+        eprintln!("skipping: no `zerostack` on PATH (set ZS_BIN to run this test)");
+        return;
+    };
+    let dir = support::temp_dir();
+    let command = Command::new(&binary)
+        .data_dir(dir.path().join("data"))
+        .config_dir(dir.path().join("config"))
+        .home(dir.path().join("home"))
+        .permission(PermissionMode::ReadOnly)
+        .message("-not-a-flag")
+        .env("OPENROUTER_API_KEY", "sdk-test-key");
+
+    let out = Run::config(&command).unwrap();
+    assert!(
+        out.text.contains("Directories:"),
+        "prompt was rejected as a flag: {}",
+        out.stderr
+    );
 }
 
 #[test]

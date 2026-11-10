@@ -678,6 +678,40 @@ fn read_capped(path: &Path, cap: usize) -> (String, bool) {
     (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
+fn decode_utf8(pending: &mut Vec<u8>, flush: bool) -> Option<String> {
+    let mut text = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                text.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    text.push_str(std::str::from_utf8(&pending[..valid]).unwrap_or_default());
+                    pending.drain(..valid);
+                }
+                match error.error_len() {
+                    Some(len) => {
+                        text.push_str(&String::from_utf8_lossy(&pending[..len]));
+                        pending.drain(..len);
+                    }
+                    None => {
+                        if flush {
+                            text.push_str(&String::from_utf8_lossy(pending));
+                            pending.clear();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 #[derive(Debug)]
 struct Pipe {
     handle: Option<JoinHandle<(String, bool)>>,
@@ -693,16 +727,17 @@ impl Pipe {
             .name("zerostack-sdk-pipe".into())
             .spawn(move || {
                 let mut buf = Vec::new();
+                let mut pending = Vec::new();
                 let mut chunk = [0u8; 8192];
                 let mut truncated = false;
                 loop {
                     match reader.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(n) => {
-                            events.publish(OutputEvent {
-                                stream,
-                                text: String::from_utf8_lossy(&chunk[..n]).into_owned(),
-                            });
+                            pending.extend_from_slice(&chunk[..n]);
+                            if let Some(text) = decode_utf8(&mut pending, false) {
+                                events.publish(OutputEvent { stream, text });
+                            }
                             let room = cap.saturating_sub(buf.len());
                             let take = room.min(n);
                             buf.extend_from_slice(&chunk[..take]);
@@ -713,6 +748,9 @@ impl Pipe {
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
+                }
+                if let Some(text) = decode_utf8(&mut pending, true) {
+                    events.publish(OutputEvent { stream, text });
                 }
                 (String::from_utf8_lossy(&buf).into_owned(), truncated)
             })
@@ -755,5 +793,30 @@ mod tests {
     #[test]
     fn output_text_trims_when_default_is_empty() {
         assert_eq!(Output::default().text(), "");
+    }
+
+    #[test]
+    fn utf8_decoder_waits_for_a_split_code_point() {
+        let mut pending = vec![0xC3];
+        assert_eq!(decode_utf8(&mut pending, false), None);
+        assert_eq!(pending, [0xC3]);
+
+        pending.push(0xA9);
+        assert_eq!(decode_utf8(&mut pending, false).as_deref(), Some("é"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn utf8_decoder_flushes_incomplete_or_invalid_tail() {
+        let mut pending = vec![0xC3];
+        assert_eq!(decode_utf8(&mut pending, true).as_deref(), Some("\u{FFFD}"));
+        assert!(pending.is_empty());
+
+        let mut pending = vec![0xFF, b'a'];
+        assert_eq!(
+            decode_utf8(&mut pending, false).as_deref(),
+            Some("\u{FFFD}a")
+        );
+        assert!(pending.is_empty());
     }
 }

@@ -70,10 +70,18 @@ impl PermissionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    Flag,
+    Value,
+    Positional,
+}
+
 #[derive(Debug, Clone)]
 struct Arg {
     text: OsString,
     secret: bool,
+    kind: ArgKind,
 }
 
 /// A `zerostack` command line: program, arguments, environment and stdio policy.
@@ -156,6 +164,7 @@ impl Command {
         self.args.push(Arg {
             text: arg.into(),
             secret: false,
+            kind: ArgKind::Flag,
         });
         self
     }
@@ -165,6 +174,7 @@ impl Command {
         self.args.push(Arg {
             text: arg.into(),
             secret: true,
+            kind: ArgKind::Value,
         });
         self
     }
@@ -173,6 +183,7 @@ impl Command {
         self.args.push(Arg {
             text: OsString::from(name),
             secret: false,
+            kind: ArgKind::Flag,
         });
         self
     }
@@ -181,10 +192,12 @@ impl Command {
         self.args.push(Arg {
             text: OsString::from(name),
             secret: false,
+            kind: ArgKind::Flag,
         });
         self.args.push(Arg {
             text: value.into(),
             secret: false,
+            kind: ArgKind::Value,
         });
         self
     }
@@ -193,10 +206,12 @@ impl Command {
         self.args.push(Arg {
             text: OsString::from(name),
             secret: false,
+            kind: ArgKind::Flag,
         });
         self.args.push(Arg {
             text: value.into(),
             secret: true,
+            kind: ArgKind::Value,
         });
         self
     }
@@ -236,8 +251,16 @@ impl Command {
     ///
     /// One argument per call. zerostack joins them with single spaces, so
     /// passing a multi-word prompt as one argument round-trips unchanged.
-    pub fn message(self, message: impl Into<OsString>) -> Self {
-        self.arg(message)
+    ///
+    /// Messages are emitted after a `--` end-of-options separator when they
+    /// start with `-`, so a prompt such as `-1 + 1?` is not parsed as a flag.
+    pub fn message(mut self, message: impl Into<OsString>) -> Self {
+        self.args.push(Arg {
+            text: message.into(),
+            secret: false,
+            kind: ArgKind::Positional,
+        });
+        self
     }
 
     // --- model / provider -------------------------------------------------
@@ -306,6 +329,7 @@ impl Command {
                 self.args.push(Arg {
                     text: OsString::from(mode.flag()),
                     secret: false,
+                    kind: ArgKind::Flag,
                 });
                 self.permission_index = Some(self.args.len() - 1);
             }
@@ -441,10 +465,12 @@ impl Command {
                 self.args.push(Arg {
                     text: OsString::from("--tools"),
                     secret: false,
+                    kind: ArgKind::Flag,
                 });
                 self.args.push(Arg {
                     text: OsString::from(joined),
                     secret: false,
+                    kind: ArgKind::Value,
                 });
                 self.tools_value = Some(self.args.len() - 1);
             }
@@ -690,12 +716,68 @@ impl Command {
             return true;
         }
         self.args.iter().any(|arg| {
+            if arg.kind != ArgKind::Flag {
+                return false;
+            }
             let text = arg.text.to_string_lossy();
             text == flag
                 || text
                     .strip_prefix(flag)
                     .is_some_and(|rest| rest.starts_with('='))
         })
+    }
+
+    fn needs_end_of_options(&self) -> bool {
+        self.args.iter().any(|arg| {
+            arg.kind == ArgKind::Positional && arg.text.to_string_lossy().starts_with('-')
+        })
+    }
+
+    fn extend_argv(&self, argv: &mut Vec<OsString>) {
+        if self.needs_end_of_options() {
+            argv.extend(
+                self.args
+                    .iter()
+                    .filter(|arg| arg.kind != ArgKind::Positional)
+                    .map(|arg| arg.text.clone()),
+            );
+            argv.push(OsString::from("--"));
+            argv.extend(
+                self.args
+                    .iter()
+                    .filter(|arg| arg.kind == ArgKind::Positional)
+                    .map(|arg| arg.text.clone()),
+            );
+        } else {
+            argv.extend(self.args.iter().map(|arg| arg.text.clone()));
+        }
+    }
+
+    fn extend_redacted_argv(&self, argv: &mut Vec<String>) {
+        let render = |arg: &Arg| {
+            if arg.secret {
+                "***".to_string()
+            } else {
+                arg.text.to_string_lossy().into_owned()
+            }
+        };
+        if self.needs_end_of_options() {
+            argv.extend(
+                self.args
+                    .iter()
+                    .filter(|arg| arg.kind != ArgKind::Positional)
+                    .map(render),
+            );
+            argv.push("--".to_string());
+            argv.extend(
+                self.args
+                    .iter()
+                    .filter(|arg| arg.kind == ArgKind::Positional)
+                    .map(render),
+            );
+        } else {
+            argv.extend(self.args.iter().map(render));
+        }
     }
 
     /// Reject combinations that cannot mean anything.
@@ -776,12 +858,12 @@ impl Command {
                 "interactive mode is not supported".into(),
             ));
         }
-        let mut argv = Vec::with_capacity(self.args.len() + 2);
+        let mut argv = Vec::with_capacity(self.args.len() + 3);
         argv.push(self.program.as_os_str().to_os_string());
         if let Some(flag) = self.mode.flag() {
             argv.push(OsString::from(flag));
         }
-        argv.extend(self.args.iter().map(|a| a.text.clone()));
+        self.extend_argv(&mut argv);
         Ok(argv)
     }
 
@@ -789,13 +871,7 @@ impl Command {
     pub fn redacted_argv(&self) -> Vec<String> {
         let mut argv = vec![self.program.display().to_string()];
         argv.extend(mode_flag_strings(self.mode));
-        argv.extend(self.args.iter().map(|a| {
-            if a.secret {
-                "***".to_string()
-            } else {
-                a.text.to_string_lossy().into_owned()
-            }
-        }));
+        self.extend_redacted_argv(&mut argv);
         argv
     }
 
@@ -834,6 +910,11 @@ impl Command {
     /// Environment the child will see, on top of the inherited one.
     pub fn extra_env(&self) -> &[(OsString, OsString)] {
         &self.envs
+    }
+
+    /// Whether [`Command::env_clear`] was called.
+    pub fn clears_env(&self) -> bool {
+        self.env_clear
     }
 
     /// Working directory for the child, if set.
@@ -1042,5 +1123,61 @@ mod tests {
         assert_eq!(quote("plain"), "plain");
         assert_eq!(quote("two words"), "'two words'");
         assert_eq!(quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn dash_leading_messages_follow_an_end_of_options_separator() {
+        let c = cmd().print().model("m").message("-1 + 1?").tools(["read"]);
+        assert_eq!(
+            c.argv().unwrap(),
+            [
+                OsString::from("/usr/bin/zerostack"),
+                OsString::from("--print"),
+                OsString::from("--model"),
+                OsString::from("m"),
+                OsString::from("--tools"),
+                OsString::from("read"),
+                OsString::from("--"),
+                OsString::from("-1 + 1?"),
+            ]
+        );
+        assert_eq!(
+            c.redacted_argv(),
+            [
+                "/usr/bin/zerostack",
+                "--print",
+                "--model",
+                "m",
+                "--tools",
+                "read",
+                "--",
+                "-1 + 1?",
+            ]
+        );
+    }
+
+    #[test]
+    fn ordinary_messages_need_no_separator() {
+        let argv = cmd().print().message("hello").argv().unwrap();
+        assert_eq!(
+            argv,
+            [
+                OsString::from("/usr/bin/zerostack"),
+                OsString::from("--print"),
+                OsString::from("hello"),
+            ]
+        );
+    }
+
+    #[test]
+    fn has_flag_ignores_values_and_messages() {
+        let c = cmd().print().model("--loop").message("--acp");
+        assert!(!c.has_flag("--loop"), "values are not flags");
+        assert!(!c.has_flag("--acp"), "messages are not flags");
+        assert!(c.has_flag("--model"));
+        assert!(c.has_flag("--print"));
+
+        let caps = Capabilities::default();
+        assert!(c.check_capabilities(&caps).is_ok());
     }
 }

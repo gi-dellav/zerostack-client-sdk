@@ -187,6 +187,46 @@ fn for_command_uses_the_childs_data_dir() {
     assert_eq!(store.dir(), data.join("sessions"));
 }
 
+#[cfg(unix)]
+#[test]
+fn for_command_follows_the_child_home_and_expands_home_forms() {
+    let dir = support::temp_dir();
+    let home = dir.path().join("home");
+
+    #[cfg(target_os = "macos")]
+    let expected = home.join("Library/Application Support/zerostack/sessions");
+    #[cfg(not(target_os = "macos"))]
+    let expected = home.join(".local/share/zerostack/sessions");
+
+    let command = Command::from_program("/bin/true").env_clear().home(&home);
+    assert_eq!(SessionStore::for_command(&command).dir(), expected);
+
+    let dollar_home = Command::from_program("/bin/true")
+        .home(&home)
+        .data_dir("$HOME/session-data");
+    assert_eq!(
+        SessionStore::for_command(&dollar_home).dir(),
+        home.join("session-data/sessions")
+    );
+
+    let other_user = Command::from_program("/bin/true")
+        .home(&home)
+        .data_dir("~other/session-data");
+    assert_eq!(
+        SessionStore::for_command(&other_user).dir(),
+        std::path::Path::new("~other/session-data/sessions")
+    );
+
+    let xdg = dir.path().join("xdg");
+    let with_xdg = Command::from_program("/bin/true")
+        .home(&home)
+        .env("XDG_DATA_HOME", &xdg);
+    assert_eq!(
+        SessionStore::for_command(&with_xdg).dir(),
+        xdg.join("zerostack/sessions")
+    );
+}
+
 #[test]
 fn wait_for_name_polls_until_the_file_appears() {
     let dir = support::temp_dir();

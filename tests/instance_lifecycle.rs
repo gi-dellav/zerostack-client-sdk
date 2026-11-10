@@ -264,6 +264,35 @@ fn subscribe_output_receives_chunks_produced_after_the_subscription() {
 }
 
 #[test]
+fn live_output_does_not_corrupt_utf8_split_across_reads() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "printf '\\303'; sleep 0.2; printf '\\251\\n'");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observer = OutputObserver::new({
+        let seen = Arc::clone(&seen);
+        move |event| seen.lock().unwrap().push(event)
+    });
+
+    let mut instance =
+        Instance::spawn(&command, SpawnOptions::default().output_observer(observer)).unwrap();
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(output.stdout, "é\n");
+
+    let seen = seen.lock().unwrap();
+    let live: String = seen
+        .iter()
+        .filter(|event| event.stream == Stream::Stdout)
+        .map(|event| event.text.as_str())
+        .collect();
+    assert!(
+        live.contains('é') && !live.contains('\u{FFFD}'),
+        "split UTF-8 must survive live decoding: {live:?}"
+    );
+}
+
+#[test]
 fn wait_for_state_follows_status_signals() {
     let dir = support::temp_dir();
     let socket = dir.path().join("sock/state.sock");

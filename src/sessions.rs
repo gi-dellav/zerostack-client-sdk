@@ -8,6 +8,7 @@
 //! (unknown fields are kept in the `extra` maps, every known field has a
 //! default) and never writes.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -451,26 +452,43 @@ impl SessionStore {
 
     /// Resolve the directory from a child [`Command`]'s environment.
     ///
-    /// Uses the last `ZS_DATA_DIR` set on the command (the same value the
-    /// child will see), then `XDG_DATA_HOME`, then
-    /// [`SessionStore::discover`]. A `~` in `ZS_DATA_DIR` is expanded against
-    /// the child's `HOME`.
+    /// Mirroring the child's own lookup: the last `ZS_DATA_DIR` the child will
+    /// see, then `XDG_DATA_HOME`, then (on Unix) its `HOME`, then
+    /// [`SessionStore::discover`]. `~` and `$HOME` in `ZS_DATA_DIR` are
+    /// expanded against the child's `HOME`.
     pub fn for_command(command: &Command) -> Self {
-        if let Some(value) = child_env(command, "ZS_DATA_DIR")
+        let explicit = |name: &str| child_env(command, name).map(OsStr::to_os_string);
+        let inherited = |name: &str| {
+            if command.clears_env() {
+                None
+            } else {
+                std::env::var_os(name)
+            }
+        };
+        let effective = |name: &str| explicit(name).or_else(|| inherited(name));
+
+        if let Some(value) = effective("ZS_DATA_DIR")
             && !value.is_empty()
         {
-            let home = child_env(command, "HOME")
+            let home = effective("HOME")
+                .filter(|home| !home.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+                .or_else(dirs::home_dir);
             return Self {
                 dir: expand_tilde_with_home(PathBuf::from(value), home).join("sessions"),
             };
         }
-        if let Some(xdg) = child_env(command, "XDG_DATA_HOME")
+        if let Some(xdg) = effective("XDG_DATA_HOME")
             && !xdg.is_empty()
         {
             return Self {
                 dir: PathBuf::from(xdg).join("zerostack/sessions"),
+            };
+        }
+        #[cfg(unix)]
+        if let Some(home) = effective("HOME").filter(|home| !home.is_empty()) {
+            return Self {
+                dir: data_dir_from_home(PathBuf::from(home)).join("sessions"),
             };
         }
         Self::discover()
@@ -668,37 +686,56 @@ fn data_dir() -> PathBuf {
     {
         return expand_tilde(PathBuf::from(raw));
     }
-    if let Some(dir) = dirs::data_dir() {
-        return dir.join("zerostack");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/zerostack")
+    let base = dirs::data_dir().unwrap_or_else(|| {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    });
+    base.join("zerostack")
 }
 
-fn child_env<'a>(command: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
+#[cfg(unix)]
+fn data_dir_from_home(home: PathBuf) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library/Application Support/zerostack")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".local/share/zerostack")
+    }
+}
+
+fn child_env<'a>(command: &'a Command, name: &str) -> Option<&'a OsStr> {
     command
         .extra_env()
         .iter()
         .rev()
-        .find(|(key, _)| key.as_os_str() == std::ffi::OsStr::new(name))
+        .find(|(key, _)| key.as_os_str() == OsStr::new(name))
         .map(|(_, value)| value.as_os_str())
 }
 
 fn expand_tilde(path: PathBuf) -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    expand_tilde_with_home(path, home)
+    expand_tilde_with_home(path, dirs::home_dir())
 }
 
 fn expand_tilde_with_home(path: PathBuf, home: Option<PathBuf>) -> PathBuf {
-    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix('~')) else {
-        return path;
-    };
     let Some(home) = home else {
         return path;
     };
-    home.join(rest.trim_start_matches('/'))
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if raw == "~" || raw == "$HOME" {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    if let Some(rest) = raw.strip_prefix("$HOME/") {
+        return home.join(rest);
+    }
+    path
 }
 
 #[cfg(test)]
@@ -753,8 +790,37 @@ mod tests {
     fn tilde_expands() {
         assert_eq!(
             expand_tilde(PathBuf::from("~/x")),
-            PathBuf::from(std::env::var("HOME").unwrap()).join("x")
+            dirs::home_dir().unwrap().join("x")
         );
         assert_eq!(expand_tilde(PathBuf::from("/abs")), PathBuf::from("/abs"));
+    }
+
+    #[test]
+    fn tilde_forms_match_zerostack() {
+        let home = Some(PathBuf::from("/home/user"));
+        for (input, expected) in [
+            ("~", "/home/user"),
+            ("~/x", "/home/user/x"),
+            ("$HOME", "/home/user"),
+            ("$HOME/x", "/home/user/x"),
+        ] {
+            assert_eq!(
+                expand_tilde_with_home(PathBuf::from(input), home.clone()),
+                PathBuf::from(expected),
+                "{input}"
+            );
+        }
+        // Other users' homes and unrelated variables are left alone.
+        for input in ["~other/x", "$HOMELESS/x", "~x"] {
+            assert_eq!(
+                expand_tilde_with_home(PathBuf::from(input), home.clone()),
+                PathBuf::from(input),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            expand_tilde_with_home(PathBuf::from("~/x"), None),
+            PathBuf::from("~/x")
+        );
     }
 }

@@ -119,8 +119,9 @@ pub use unix::StatusListener;
 #[cfg(unix)]
 mod unix {
     use std::io::{BufRead, BufReader};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -181,7 +182,13 @@ mod unix {
             }
 
             let listener = UnixListener::bind(&path)?;
-            let mut perms = std::fs::metadata(&path)?.permissions();
+            let mut perms = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata.permissions(),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(Error::Io(e));
+                }
+            };
             perms.set_mode(0o600);
             if let Err(e) = std::fs::set_permissions(&path, perms) {
                 let _ = std::fs::remove_file(&path);
@@ -196,10 +203,16 @@ mod unix {
             });
 
             let thread_inner = Arc::clone(&inner);
-            let thread = thread::Builder::new()
+            let thread = match thread::Builder::new()
                 .name(format!("zerostack-status:{}", path.display()))
                 .spawn(move || accept_loop(listener, thread_inner))
-                .map_err(Error::Io)?;
+            {
+                Ok(thread) => thread,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(Error::Io(e));
+                }
+            };
 
             Ok(Self {
                 path,
@@ -269,11 +282,6 @@ mod unix {
     impl Drop for StatusListener {
         fn drop(&mut self) {
             self.inner.stop.store(true, Ordering::SeqCst);
-            // The accept loop is blocked in `accept`; a throwaway connection
-            // is the cheapest way to wake it.
-            if let Ok(stream) = UnixStream::connect(&self.path) {
-                drop(stream);
-            }
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
             }
@@ -282,11 +290,32 @@ mod unix {
     }
 
     fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
-        for connection in listener.incoming() {
+        let fd = listener.as_raw_fd();
+        loop {
             if inner.stop.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(stream) = connection else { break };
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, 100) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if inner.stop.load(Ordering::SeqCst) {
+                break;
+            }
             // A client that connects but never sends must not pin the accept
             // loop (and therefore `Drop`) forever. The protocol sender writes
             // its line immediately, so a short bound is safe.

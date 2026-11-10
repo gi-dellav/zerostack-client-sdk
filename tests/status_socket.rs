@@ -110,6 +110,22 @@ fn dropping_the_listener_unlinks_the_socket() {
 }
 
 #[test]
+fn dropping_the_listener_after_the_socket_vanishes_does_not_hang() {
+    let dir = support::temp_dir();
+    let path = dir.path().join("unlinked.sock");
+    let listener = StatusListener::bind(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let started = Instant::now();
+    drop(listener);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "drop took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn several_subscribers_each_get_every_signal() {
     let dir = support::temp_dir();
     let path = dir.path().join("multi.sock");
