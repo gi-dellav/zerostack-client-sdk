@@ -115,7 +115,7 @@ impl Fleet {
         };
         opts = opts.id(id.clone());
         if let Some(dir) = &self.opts.status_dir {
-            std::fs::create_dir_all(dir)?;
+            // `StatusListener::bind` creates missing parents with 0700.
             opts = opts.status_socket(dir.join(format!("{id}.sock")));
         }
 

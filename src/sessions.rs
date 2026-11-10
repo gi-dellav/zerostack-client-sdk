@@ -521,26 +521,25 @@ impl SessionStore {
 
     /// Sessions whose id starts with `prefix`, or whose name contains it
     /// (case-insensitive) — the same matching zerostack uses for `--session`.
+    ///
+    /// Both conditions are checked in one pass, so a name match is not hidden
+    /// by an unrelated id-prefix match. This matters for
+    /// [`SessionStore::resolve`], where the union decides whether a
+    /// `--session` value is ambiguous.
     pub fn find_by_prefix(&self, prefix: &str) -> Result<Vec<SessionRecord>> {
         let needle = prefix.to_lowercase();
         let mut found: Vec<SessionRecord> = self
             .session_files()?
             .into_iter()
-            .filter(|(_, path)| {
-                path.file_stem()
+            .filter_map(|(_, path)| {
+                let id_matches = path
+                    .file_stem()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|stem| stem.starts_with(prefix))
+                    .is_some_and(|stem| stem.starts_with(prefix));
+                let session = self.read_skipping_bad(&path)?;
+                (id_matches || session.name.to_lowercase().contains(&needle)).then_some(session)
             })
-            .filter_map(|(_, path)| self.read_skipping_bad(&path))
             .collect();
-        if found.is_empty() {
-            found = self
-                .session_files()?
-                .into_iter()
-                .filter_map(|(_, path)| self.read_skipping_bad(&path))
-                .filter(|session| session.name.to_lowercase().contains(&needle))
-                .collect();
-        }
         found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         found.dedup_by(|a, b| a.id == b.id);
         Ok(found)
@@ -587,6 +586,24 @@ impl SessionStore {
         loop {
             if let Some(session) = self.find_by_name(name)? {
                 return Ok(Some(session));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Wait up to `timeout` for a session with this exact id to appear.
+    ///
+    /// A missing file is retried; an unreadable one is reported immediately.
+    pub fn wait_for_id(&self, id: &str, timeout: Duration) -> Result<Option<SessionRecord>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.load(id) {
+                Ok(session) => return Ok(Some(session)),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             if Instant::now() >= deadline {
                 return Ok(None);

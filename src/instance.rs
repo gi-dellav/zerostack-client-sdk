@@ -312,9 +312,15 @@ impl Instance {
         let events = OutputBus::new(opts.output_observer.take());
         let mut command = command.clone();
 
-        if let Some(name) = &opts.session_name {
-            command = command.name(name.as_str());
-        }
+        let session_name = match &opts.session_name {
+            Some(name) => {
+                command = command.name(name.as_str());
+                Some(name.clone())
+            }
+            None => command
+                .name_value()
+                .map(|name| name.to_string_lossy().into_owned()),
+        };
 
         let status = match &opts.status_socket {
             Some(path) => {
@@ -381,7 +387,7 @@ impl Instance {
             exit: None,
             started_at: SystemTime::now(),
             ended_at: None,
-            session_name: opts.session_name,
+            session_name,
             grace: opts.termination_grace,
             events,
         })
@@ -675,6 +681,7 @@ fn read_capped(path: &Path, cap: usize) -> (String, bool) {
 #[derive(Debug)]
 struct Pipe {
     handle: Option<JoinHandle<(String, bool)>>,
+    result: Option<(String, bool)>,
 }
 
 impl Pipe {
@@ -710,14 +717,22 @@ impl Pipe {
                 (String::from_utf8_lossy(&buf).into_owned(), truncated)
             })
             .ok();
-        Self { handle }
+        Self {
+            handle,
+            result: None,
+        }
     }
 
     fn join(&mut self) -> (String, bool) {
-        match self.handle.take() {
+        if let Some(result) = &self.result {
+            return result.clone();
+        }
+        let result = match self.handle.take() {
             Some(handle) => handle.join().unwrap_or_default(),
             None => (String::new(), false),
-        }
+        };
+        self.result = Some(result.clone());
+        result
     }
 }
 

@@ -216,6 +216,18 @@ fn print_session_honours_an_explicit_name() {
 }
 
 #[test]
+fn print_session_treats_an_empty_name_as_unset() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path());
+    let options = RunOptions::default().session_name("");
+
+    let out = Run::print_session_with_options(&command, "p", &options).unwrap();
+    let name = out.session_name.clone().expect("auto-generated name");
+    assert!(name.starts_with("run-"), "{name}");
+    assert_eq!(out.session.expect("session file found").name, name);
+}
+
+#[test]
 fn print_session_is_none_for_ephemeral_runs() {
     let dir = support::temp_dir();
     let command = session_command(dir.path()).no_session();

@@ -82,7 +82,8 @@ uses zerostack's documented provider environment variables, while
 * Live output events require `Capture::Piped` (the default); file capture is designed for runs
   whose output should never grow the SDK's heap.
 * A running status listener must not stall: zerostack's sender blocks on `connect`/`write`.
-  Keep the socket in a 0700 directory (`StatusListener::bind` does that for the parent dir).
+  `StatusListener::bind` creates missing parent directories as 0700 and restricts the socket
+  itself to the owner, but never chmods an existing directory (which could be shared `/tmp`).
 * Session files are zerostack's internal format. The SDK parses them defensively, never writes
   them, and keeps unknown fields in `SessionRecord::extra`.
 * Parent processes cannot be trusted to clean up: killing the SDK with `SIGKILL` bypasses `Drop`.

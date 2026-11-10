@@ -240,6 +240,7 @@ impl Run {
                 spawn
                     .session_name
                     .clone()
+                    .filter(|name| !name.is_empty())
                     .or_else(|| {
                         command
                             .name_value()
@@ -249,7 +250,7 @@ impl Run {
                     .unwrap_or_else(|| format!("run-{}", spawn.id.clone().unwrap_or_default())),
             )
         } else {
-            spawn.session_name.clone()
+            spawn.session_name.clone().filter(|name| !name.is_empty())
         };
         if let Some(name) = &session_name {
             spawn.session_name = Some(name.clone());

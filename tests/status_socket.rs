@@ -1,8 +1,9 @@
 //! The `--status-socket` protocol: parsing, state machine, listener behaviour.
 
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::{InstanceState, Signal, StatusListener};
 
@@ -152,4 +153,60 @@ fn wait_for_state_wakes_when_the_signal_arrives() {
         matches!(err, zerostack_client_sdk::Error::Timeout(_)),
         "{err}"
     );
+}
+
+#[test]
+fn binding_creates_a_private_parent_and_socket() {
+    let dir = support::temp_dir();
+    let path = dir.path().join("nested/private/run.sock");
+    let _listener = StatusListener::bind(&path).unwrap();
+
+    let parent_mode = std::fs::metadata(path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        parent_mode & 0o077,
+        0,
+        "parent must not be group/world accessible"
+    );
+    let socket_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(socket_mode, 0o600);
+}
+
+#[test]
+fn binding_does_not_change_an_existing_parent_directory() {
+    let dir = support::temp_dir();
+    let parent = dir.path().join("shared");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = parent.join("run.sock");
+    let _listener = StatusListener::bind(&path).unwrap();
+
+    let parent_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        parent_mode, 0o755,
+        "an existing parent (e.g. /tmp) must not be chmodded"
+    );
+}
+
+#[test]
+fn dropping_the_listener_is_not_blocked_by_a_silent_client() {
+    let dir = support::temp_dir();
+    let path = dir.path().join("silent.sock");
+    let listener = StatusListener::bind(&path).unwrap();
+    let silent = UnixStream::connect(&path).expect("connect");
+    // Let the accept loop pick the connection up and block in read.
+    std::thread::sleep(Duration::from_millis(100));
+
+    let started = Instant::now();
+    drop(listener);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "dropping a listener behind a silent client took {elapsed:?}"
+    );
+    drop(silent);
 }

@@ -56,6 +56,19 @@ fn output_is_capped_and_flagged() {
 }
 
 #[test]
+fn output_can_be_read_more_than_once() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "echo once\necho twice >&2");
+    let mut instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+
+    let (_, first) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    let second = instance.output();
+    assert_eq!(first, second);
+    assert_eq!(second.stdout, "once\n");
+    assert_eq!(second.stderr, "twice\n");
+}
+
+#[test]
 fn capture_to_files_keeps_output_out_of_memory() {
     let dir = support::temp_dir();
     let logs = dir.path().join("logs");
@@ -175,6 +188,26 @@ fn session_name_is_forwarded_as_the_name_flag() {
     let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
     assert!(output.stdout.contains("arg=--name"), "{}", output.stdout);
     assert!(output.stdout.contains("arg=sdk-name"), "{}", output.stdout);
+}
+
+#[test]
+fn session_name_reports_a_name_configured_on_the_command() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "exec sleep 5").name("from-command");
+    let instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+    assert_eq!(instance.session_name(), Some("from-command"));
+
+    let binary = support::stub(dir.path(), "zerostack-second", "exec sleep 5");
+    let command = Command::new(&binary)
+        .print()
+        .message("go")
+        .name("from-command");
+    let instance = Instance::spawn(
+        &command,
+        SpawnOptions::default().session_name("from-options"),
+    )
+    .unwrap();
+    assert_eq!(instance.session_name(), Some("from-options"));
 }
 
 #[test]

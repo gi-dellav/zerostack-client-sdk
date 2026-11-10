@@ -105,15 +105,41 @@ impl Conversation {
             command = command.session(id);
         }
 
-        // `Instance::spawn` appends `--name` from these options, so the first
-        // turn is named here and later turns keep the same correlation key.
         let mut options = self.options.clone();
-        options.spawn.session_name = Some(self.name.clone());
+        // Only the first turn uses `--name`: it is how `Run::print_session`
+        // locates the session it just created. A resumed run is matched by id
+        // (zerostack ignores `--name` when `--session` is set and keeps the
+        // session's original name), so a name-based lookup would be wrong for
+        // unnamed sessions.
+        options.spawn.session_name = if self.session_id.is_some() {
+            None
+        } else {
+            Some(self.name.clone())
+        };
 
-        let output = Run::print_session_with_options(&command, prompt, &options)?;
+        let output = if let Some(id) = &self.session_id {
+            let print = Run::print_with_options(&command, prompt, &options)?;
+            let session = self.store.wait_for_id(id, options.session_timeout)?;
+            let session_name = session
+                .as_ref()
+                .map(|session| session.name.clone())
+                .filter(|name| !name.is_empty())
+                .or_else(|| Some(self.name.clone()));
+            SessionOutput {
+                output: print,
+                session,
+                session_name,
+            }
+        } else {
+            Run::print_session_with_options(&command, prompt, &options)?
+        };
+
         if let Some(session) = &output.session {
             self.session_id = Some(session.id.clone());
             self.last = Some(session.clone());
+            if !session.name.is_empty() {
+                self.name = session.name.clone();
+            }
         }
         Ok(output)
     }

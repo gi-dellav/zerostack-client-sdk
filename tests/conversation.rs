@@ -2,7 +2,9 @@
 
 mod support;
 
-use zerostack_client_sdk::{Command, Conversation, PermissionMode};
+use std::time::Duration;
+
+use zerostack_client_sdk::{Command, Conversation, PermissionMode, RunOptions};
 
 const CONVERSATION_STUB: &str = r#"name=""
 session=""
@@ -90,5 +92,57 @@ fn resuming_an_unknown_session_is_an_error() {
     assert!(
         matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
         "{err}"
+    );
+}
+
+const RESUME_STUB: &str = r#"session=""
+prompt=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --session) session="$arg"; prev=""; continue;;
+  esac
+  case "$arg" in
+    --session|--name) prev="$arg";;
+    -*) ;;
+    *) prompt="$arg";;
+  esac
+done
+# Like zerostack, `--name` does not rename a session resumed with --session.
+id="${session:-new-session}"
+if [ ! -f "$ZS_DATA_DIR/sessions/$id.json" ]; then
+  mkdir -p "$ZS_DATA_DIR/sessions"
+  printf '{"id":"%s","name":"","messages":[]}' "$id" > "$ZS_DATA_DIR/sessions/$id.json"
+fi
+echo "session=${session:-none} prompt=$prompt""#;
+
+#[test]
+fn resuming_an_unnamed_session_correlates_by_id() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(
+        data.join("sessions/unnamed-1.json"),
+        r#"{"id":"unnamed-1","name":"","messages":[{"role":"user","content":"old"}]}"#,
+    );
+    let binary = support::stub(dir.path(), "zerostack-resume-unnamed", RESUME_STUB);
+    let cmd = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(&data);
+
+    let mut conversation = Conversation::resume(&cmd, "unnamed-1").unwrap();
+    // A name lookup could never succeed here: zerostack keeps the original
+    // (empty) name on resume, so the record must be found by id instead.
+    conversation = conversation
+        .with_options(RunOptions::default().session_timeout(Duration::from_millis(200)));
+    let out = conversation.send("next").unwrap();
+
+    assert!(out.output.text.contains("session=unnamed-1"));
+    let session = out.session.expect("resumed session record");
+    assert_eq!(session.id, "unnamed-1");
+    assert_eq!(conversation.session_id(), Some("unnamed-1"));
+    assert_eq!(
+        conversation.last_session().unwrap().id,
+        "unnamed-1",
+        "the resumed turn must update last_session"
     );
 }

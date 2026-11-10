@@ -119,7 +119,7 @@ pub use unix::StatusListener;
 #[cfg(unix)]
 mod unix {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -157,17 +157,20 @@ mod unix {
     impl StatusListener {
         /// Bind `path`, replacing a stale socket file left by a crashed peer.
         ///
-        /// The parent directory is created with mode 0700: anything that can
-        /// bind this path observes the agent's activity timeline.
+        /// Missing parent directories are created with mode 0700; an existing
+        /// parent is left untouched (it may be a shared directory such as
+        /// `/tmp`). The socket file itself is restricted to the owner, since
+        /// connecting to it is what exposes the agent's activity timeline.
         pub fn bind(path: impl Into<PathBuf>) -> Result<Self> {
             let path = path.into();
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
+                && !parent.exists()
             {
-                std::fs::create_dir_all(parent)?;
-                let mut perms = std::fs::metadata(parent)?.permissions();
-                perms.set_mode(0o700);
-                let _ = std::fs::set_permissions(parent, perms);
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                builder.mode(0o700);
+                builder.create(parent)?;
             }
             // A crashed listener leaves the inode behind; every later signal
             // would then be dropped with ECONNREFUSED.
@@ -178,6 +181,12 @@ mod unix {
             }
 
             let listener = UnixListener::bind(&path)?;
+            let mut perms = std::fs::metadata(&path)?.permissions();
+            perms.set_mode(0o600);
+            if let Err(e) = std::fs::set_permissions(&path, perms) {
+                let _ = std::fs::remove_file(&path);
+                return Err(Error::Io(e));
+            }
             let inner = Arc::new(Inner {
                 state: Mutex::new(InstanceState::Starting),
                 changed: Condvar::new(),
@@ -278,6 +287,10 @@ mod unix {
                 break;
             }
             let Ok(stream) = connection else { break };
+            // A client that connects but never sends must not pin the accept
+            // loop (and therefore `Drop`) forever. The protocol sender writes
+            // its line immediately, so a short bound is safe.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
             let mut line = String::new();
             if BufReader::new(stream).read_line(&mut line).is_err() {
                 continue;

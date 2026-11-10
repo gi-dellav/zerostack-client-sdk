@@ -233,3 +233,59 @@ fn resolve_rejects_ambiguous_prefixes() {
     assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
     assert_eq!(store.resolve("aaaa").unwrap().unwrap().id, "aaaa");
 }
+
+#[test]
+fn prefix_lookup_unions_id_and_name_matches() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(
+        data.join("sessions/aaaa.json"),
+        r#"{"id": "aaaa", "name": "unrelated"}"#,
+    );
+    support::write(
+        data.join("sessions/bbbb.json"),
+        r#"{"id": "bbbb", "name": "x-aaaa-y"}"#,
+    );
+    let store = SessionStore::at(&data);
+
+    // zerostack matches either the file-stem prefix or a name containing the
+    // needle, so both sessions must be returned and `--session aaaa` is
+    // ambiguous in the real CLI too.
+    let ids: Vec<_> = store
+        .find_by_prefix("aaaa")
+        .unwrap()
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    assert!(ids.contains(&"aaaa".to_string()), "{ids:?}");
+    assert!(ids.contains(&"bbbb".to_string()), "{ids:?}");
+    assert!(matches!(store.resolve("aaaa"), Err(Error::InvalidArgs(_))));
+}
+
+#[test]
+fn wait_for_id_polls_until_the_file_appears() {
+    let dir = support::temp_dir();
+    let sessions = dir.path().join("sessions");
+    let store = SessionStore::from_sessions_dir(&sessions);
+    let writer_sessions = sessions.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(75));
+        support::write(
+            writer_sessions.join("eeeeeeee-5555.json"),
+            r#"{"id": "eeeeeeee-5555", "name": "late-id"}"#,
+        );
+    });
+
+    let found = store
+        .wait_for_id("eeeeeeee-5555", Duration::from_secs(2))
+        .unwrap()
+        .expect("file appears before the timeout");
+    writer.join().unwrap();
+    assert_eq!(found.name, "late-id");
+    assert!(
+        store
+            .wait_for_id("ffffffff-6666", Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+}
