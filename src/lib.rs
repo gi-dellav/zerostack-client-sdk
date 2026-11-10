@@ -1,0 +1,59 @@
+//! Rust SDK for managing `zerostack` instances (CLI processes).
+//!
+//! Three layers, each usable on its own:
+//!
+//! * [`Binary`] + [`Command`] — find the executable, probe its [`Capabilities`],
+//!   build a typed command line, and preflight feature-gated flags.
+//! * [`Instance`] — spawn, observe run state through `--status-socket`, stream
+//!   live output, capture output, stop cleanly. [`Run`] wraps the common
+//!   one-shot `-p` case, [`Fleet`] manages many instances at once, and
+//!   [`Conversation`] keeps a multi-turn session across runs.
+//! * [`SessionStore`] — read the session files those runs leave on disk,
+//!   including typed tool calls/results and token/cost totals.
+//!
+//! The SDK never drives the interactive TUI (it needs a terminal) and never
+//! sets `--pure-stdout`: with `-p` alone, stdout carries just the response.
+//!
+//! ```no_run
+//! use zerostack_client_sdk::{Binary, Command, PermissionMode, Run};
+//!
+//! # fn main() -> zerostack_client_sdk::Result<()> {
+//! let binary = Binary::discover()?;
+//! let cmd = Command::new(&binary).permission(PermissionMode::ReadOnly);
+//! let out = Run::print(&cmd, "list the files in this repo")?;
+//! println!("{}", out.text);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Headless modes deny every permission prompt (`-p`/`--loop` have no one to
+//! ask), so pick a [`PermissionMode`] explicitly instead of relying on prompts.
+
+mod error;
+
+pub mod binary;
+pub mod command;
+pub mod conversation;
+pub mod fleet;
+pub mod instance;
+pub mod run;
+pub mod sessions;
+pub mod status;
+
+pub use binary::{Binary, Capabilities, ENV_BIN};
+pub use command::{Command, Mode, PermissionMode, provider_api_key_env};
+pub use conversation::Conversation;
+pub use error::{Error, Result};
+pub use fleet::{Fleet, FleetOptions, InstanceSnapshot};
+pub use instance::{
+    Capture, ExitStatus, Instance, InstanceId, Output, OutputEvent, OutputObserver, SpawnOptions,
+    Stream,
+};
+pub use run::{
+    DEFAULT_SESSION_TIMEOUT, DEFAULT_TIMEOUT, PrintOutput, Run, RunOptions, SessionOutput,
+};
+pub use sessions::{
+    CompactionRecord, MessageRole, PermissionAllowEntry, PromptRef, PromptSource,
+    SessionMessageRecord, SessionRecord, SessionStore, ToolRecord,
+};
+pub use status::{InstanceState, Signal, StatusListener, apply};

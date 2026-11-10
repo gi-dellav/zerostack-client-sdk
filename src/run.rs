@@ -1,0 +1,331 @@
+//! One-shot headless runs: `zerostack -p <prompt>`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::{
+    Capture, Command, Error, Instance, Mode, Output, OutputObserver, Result, SessionRecord,
+    SessionStore, SpawnOptions,
+};
+
+/// Default wall-clock budget for a one-shot run.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Default wait for a session file after the process exits.
+pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a finished `-p` run produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrintOutput {
+    /// The response text: stdout with trailing whitespace trimmed.
+    ///
+    /// With `-p` alone, stdout carries only the assistant's answer. Adding
+    /// `--pure-stdout` mixes tool calls and results in, so the SDK never sets
+    /// it on its own.
+    pub text: String,
+    /// Raw stdout.
+    pub stdout: String,
+    /// Raw stderr (reasoning deltas, warnings, first-run notices).
+    pub stderr: String,
+    /// Process exit code.
+    pub code: Option<i32>,
+    /// At least one stream was cut off at the capture cap.
+    pub truncated: bool,
+}
+
+impl PrintOutput {
+    fn from_parts(status: crate::ExitStatus, output: Output) -> Self {
+        Self {
+            text: output.stdout.trim_end().to_string(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            code: status.code,
+            truncated: output.truncated,
+        }
+    }
+}
+
+/// Per-run settings for [`Run`].
+///
+/// The default keeps the historical `Run::print` behaviour: a 300-second
+/// budget, a 16 MiB capture cap, and no session name.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    /// Wall-clock budget for the child.
+    pub timeout: Duration,
+    /// How long to wait for the session file after the child exits.
+    pub session_timeout: Duration,
+    /// Spawn settings (capture, status socket, observer, session name).
+    pub spawn: SpawnOptions,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TIMEOUT,
+            session_timeout: DEFAULT_SESSION_TIMEOUT,
+            spawn: SpawnOptions {
+                max_output_bytes: 16 << 20,
+                ..SpawnOptions::default()
+            },
+        }
+    }
+}
+
+impl RunOptions {
+    /// Default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the wall-clock budget.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Set how long to wait for the session file.
+    pub fn session_timeout(mut self, timeout: Duration) -> Self {
+        self.session_timeout = timeout;
+        self
+    }
+
+    /// Set the per-stream capture cap.
+    pub fn max_output_bytes(mut self, bytes: usize) -> Self {
+        self.spawn.max_output_bytes = bytes;
+        self
+    }
+
+    /// Choose where output is captured.
+    pub fn capture(mut self, capture: Capture) -> Self {
+        self.spawn.capture = capture;
+        self
+    }
+
+    /// Observe live output chunks.
+    pub fn output_observer(mut self, observer: OutputObserver) -> Self {
+        self.spawn.output_observer = Some(observer);
+        self
+    }
+
+    /// Bind a status listener at `path`.
+    pub fn status_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.spawn.status_socket = Some(path.into());
+        self
+    }
+
+    /// Set the `--name` used for session correlation.
+    pub fn session_name(mut self, name: impl Into<String>) -> Self {
+        self.spawn.session_name = Some(name.into());
+        self
+    }
+}
+
+/// A completed run plus the session file it produced, when one exists.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionOutput {
+    /// The normal one-shot result.
+    pub output: PrintOutput,
+    /// The session record, when the run wrote one and it could be found.
+    pub session: Option<SessionRecord>,
+    /// The `--name` used to correlate the run with its session file.
+    pub session_name: Option<String>,
+}
+
+/// Convenience entry points for single-prompt runs.
+///
+/// Helpers work on a clone of `command`: the caller's builder is left
+/// untouched.
+pub struct Run;
+
+impl Run {
+    /// Run `prompt` with `-p` and return the response.
+    pub fn print(command: &Command, prompt: &str) -> Result<PrintOutput> {
+        Self::print_with_timeout(command, prompt, DEFAULT_TIMEOUT)
+    }
+
+    /// [`Run::print`] with an explicit wall-clock budget.
+    ///
+    /// A run that overruns is killed and reported as [`Error::Timeout`].
+    pub fn print_with_timeout(
+        command: &Command,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<PrintOutput> {
+        let options = RunOptions::default().timeout(timeout);
+        Self::print_with_options(command, prompt, &options)
+    }
+
+    /// [`Run::print`] with full per-run options.
+    pub fn print_with_options(
+        command: &Command,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<PrintOutput> {
+        let (output, _, _) = Self::run_print(command, prompt, options, false)?;
+        Ok(output)
+    }
+
+    /// Run `prompt` and return both the response and its session record.
+    ///
+    /// The run is automatically named (`run-<id>`) unless
+    /// [`RunOptions::session_name`] is set, so the session file can be found
+    /// reliably even when several runs happen concurrently.
+    pub fn print_session(command: &Command, prompt: &str) -> Result<SessionOutput> {
+        Self::print_session_with_options(command, prompt, &RunOptions::default())
+    }
+
+    /// [`Run::print_session`] with full per-run options.
+    pub fn print_session_with_options(
+        command: &Command,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<SessionOutput> {
+        let (output, session, session_name) = Self::run_print(command, prompt, options, true)?;
+        Ok(SessionOutput {
+            output,
+            session,
+            session_name,
+        })
+    }
+
+    /// Run a shell command through zerostack's `!<cmd>` path.
+    ///
+    /// Needs no provider, model or API key: the output is the command's
+    /// stdout, which makes it the cheap way to check that the SDK can drive a
+    /// binary at all.
+    pub fn shell(command: &Command, shell_command: &str) -> Result<PrintOutput> {
+        Self::print(command, &format!("!{shell_command}"))
+    }
+
+    /// [`Run::shell`] with full per-run options.
+    pub fn shell_with_options(
+        command: &Command,
+        shell_command: &str,
+        options: &RunOptions,
+    ) -> Result<PrintOutput> {
+        Self::print_with_options(command, &format!("!{shell_command}"), options)
+    }
+
+    /// Run `--print-config` and return the resolved configuration text.
+    pub fn config(command: &Command) -> Result<PrintOutput> {
+        Self::config_with_options(command, &RunOptions::default())
+    }
+
+    /// [`Run::config`] with full per-run options.
+    pub fn config_with_options(command: &Command, options: &RunOptions) -> Result<PrintOutput> {
+        let command = command.clone().mode(Mode::PrintConfig);
+        let mut instance = Instance::spawn(&command, options.spawn.clone())?;
+        let (status, output) = instance.wait_output(Some(options.timeout))?;
+        if !status.success {
+            return Err(Error::Exit {
+                code: status.code,
+                stderr_tail: tail(&output.stderr),
+            });
+        }
+        Ok(PrintOutput::from_parts(status, output))
+    }
+
+    fn run_print(
+        command: &Command,
+        prompt: &str,
+        options: &RunOptions,
+        want_session: bool,
+    ) -> Result<(PrintOutput, Option<SessionRecord>, Option<String>)> {
+        let command = command.clone().print().message(prompt);
+        let mut spawn = options.spawn.clone();
+
+        let session_name = if want_session {
+            Some(
+                spawn
+                    .session_name
+                    .clone()
+                    .or_else(|| {
+                        command
+                            .name_value()
+                            .filter(|name| !name.is_empty())
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| format!("run-{}", spawn.id.clone().unwrap_or_default())),
+            )
+        } else {
+            spawn.session_name.clone()
+        };
+        if let Some(name) = &session_name {
+            spawn.session_name = Some(name.clone());
+        }
+
+        let mut instance = Instance::spawn(&command, spawn)?;
+        let (status, output) = instance.wait_output(Some(options.timeout))?;
+        if !status.success {
+            return Err(Error::Exit {
+                code: status.code,
+                stderr_tail: tail(&output.stderr),
+            });
+        }
+
+        let session = match &session_name {
+            Some(name) if want_session && !command.has_flag("--no-session") => {
+                SessionStore::for_command(&command).wait_for_name(name, options.session_timeout)?
+            }
+            _ => None,
+        };
+        Ok((
+            PrintOutput::from_parts(status, output),
+            session,
+            session_name,
+        ))
+    }
+}
+
+fn tail(s: &str) -> String {
+    const MAX: usize = 2000;
+    let trimmed = s.trim_end();
+    if trimmed.len() <= MAX {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len() - MAX;
+    while !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    trimmed[start..].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_stdout_without_trailing_newline() {
+        let out = PrintOutput::from_parts(
+            crate::ExitStatus {
+                code: Some(0),
+                success: true,
+                signal: None,
+            },
+            Output {
+                stdout: "answer\n\n".into(),
+                stderr: "noise\n".into(),
+                truncated: false,
+            },
+        );
+        assert_eq!(out.text, "answer");
+        assert_eq!(out.stdout, "answer\n\n");
+        assert_eq!(out.stderr, "noise\n");
+    }
+
+    #[test]
+    fn tail_keeps_the_end_on_char_boundaries() {
+        let s = "à".repeat(3000);
+        let t = tail(&s);
+        assert!(t.len() <= 2000);
+        assert!(t.chars().all(|c| c == 'à'));
+    }
+
+    #[test]
+    fn default_run_options_keep_the_old_caps() {
+        let options = RunOptions::default();
+        assert_eq!(options.timeout, DEFAULT_TIMEOUT);
+        assert_eq!(options.spawn.max_output_bytes, 16 << 20);
+    }
+}

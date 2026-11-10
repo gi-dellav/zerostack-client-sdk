@@ -1,0 +1,18 @@
+[package]
+name = "zerostack-client-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Rust SDK for managing zerostack instances (CLI processes)"
+license = "GPL-3.0-only"
+readme = "README.md"
+
+[dependencies]
+dirs = "7.0.0"
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,743 @@
+//! Read-only access to the session files zerostack writes.
+//!
+//! Layout (`src/session/storage.rs` in zerostack): `<data-dir>/sessions/<id>.json`,
+//! where `<data-dir>` is `ZS_DATA_DIR`, else `dirs::data_dir()/zerostack`, else
+//! `~/.local/share/zerostack`.
+//!
+//! The format is zerostack's internal one: this module parses it defensively
+//! (unknown fields are kept in the `extra` maps, every known field has a
+//! default) and never writes.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+
+use crate::{Command, Error, Result};
+
+/// A conversation role stored in a session file.
+///
+/// Unknown roles are preserved verbatim so a newer zerostack does not make the
+/// whole session unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MessageRole {
+    /// The user's prompt.
+    User,
+    /// The assistant's answer.
+    Assistant,
+    /// A system message.
+    System,
+    /// A tool call requested by the model.
+    ToolCall,
+    /// A tool result returned to the model.
+    ToolResult,
+    /// A tool call made by a subagent.
+    SubagentToolCall,
+    /// A role this SDK version does not know.
+    Unknown(String),
+}
+
+impl MessageRole {
+    /// The wire form used in session JSON.
+    pub fn as_str(&self) -> &str {
+        match self {
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::System => "system",
+            MessageRole::ToolCall => "tool_call",
+            MessageRole::ToolResult => "tool_result",
+            MessageRole::SubagentToolCall => "subagent_tool_call",
+            MessageRole::Unknown(role) => role,
+        }
+    }
+}
+
+impl Default for MessageRole {
+    fn default() -> Self {
+        Self::Unknown(String::new())
+    }
+}
+
+impl fmt::Display for MessageRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for MessageRole {
+    fn from(role: &str) -> Self {
+        match role {
+            "user" => MessageRole::User,
+            "assistant" => MessageRole::Assistant,
+            "system" => MessageRole::System,
+            "tool_call" => MessageRole::ToolCall,
+            "tool_result" => MessageRole::ToolResult,
+            "subagent_tool_call" => MessageRole::SubagentToolCall,
+            other => MessageRole::Unknown(other.to_string()),
+        }
+    }
+}
+
+impl From<String> for MessageRole {
+    fn from(role: String) -> Self {
+        MessageRole::from(role.as_str())
+    }
+}
+
+impl PartialEq<&str> for MessageRole {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl Serialize for MessageRole {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageRole {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Ok(MessageRole::from(String::deserialize(deserializer)?))
+    }
+}
+
+/// The source of a loaded prompt file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum PromptSource {
+    /// The prompt shipped with zerostack.
+    #[default]
+    BuiltIn,
+    /// A prompt from a user file.
+    UserFile,
+    /// A source this SDK version does not know.
+    Unknown(String),
+}
+
+impl PromptSource {
+    /// The wire form used in session JSON.
+    pub fn as_str(&self) -> &str {
+        match self {
+            PromptSource::BuiltIn => "built_in",
+            PromptSource::UserFile => "user_file",
+            PromptSource::Unknown(source) => source,
+        }
+    }
+}
+
+impl fmt::Display for PromptSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for PromptSource {
+    fn from(source: &str) -> Self {
+        match source {
+            "built_in" => PromptSource::BuiltIn,
+            "user_file" => PromptSource::UserFile,
+            other => PromptSource::Unknown(other.to_string()),
+        }
+    }
+}
+
+impl From<String> for PromptSource {
+    fn from(source: String) -> Self {
+        PromptSource::from(source.as_str())
+    }
+}
+
+impl Serialize for PromptSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for PromptSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Ok(PromptSource::from(String::deserialize(deserializer)?))
+    }
+}
+
+/// One stored session, as far as the SDK understands it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    /// Session id (also the file stem).
+    #[serde(default)]
+    pub id: String,
+    /// `--name` value, empty when unnamed.
+    #[serde(default)]
+    pub name: String,
+    /// Conversation messages.
+    #[serde(default)]
+    pub messages: Vec<SessionMessageRecord>,
+    /// Context compactions.
+    #[serde(default)]
+    pub compactions: Vec<CompactionRecord>,
+    /// Creation timestamp (RFC 3339).
+    #[serde(default)]
+    pub created_at: String,
+    /// Last-update timestamp (RFC 3339).
+    #[serde(default)]
+    pub updated_at: String,
+    /// Cumulative input tokens.
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    /// Cumulative output tokens.
+    #[serde(default)]
+    pub total_output_tokens: u64,
+    /// Cumulative cached input tokens.
+    #[serde(default)]
+    pub total_cached_input_tokens: u64,
+    /// Cumulative cache-creation input tokens.
+    #[serde(default)]
+    pub total_cache_creation_input_tokens: u64,
+    /// Cumulative cost in USD.
+    #[serde(default)]
+    pub total_cost: f64,
+    /// Estimated tokens for the whole conversation.
+    #[serde(default)]
+    pub total_estimated_tokens: u64,
+    /// Calibrated token estimate.
+    #[serde(default)]
+    pub calibrated_tokens: u64,
+    /// Messages covered by the calibration.
+    #[serde(default)]
+    pub calibrated_msg_count: usize,
+    /// Input token price per unit.
+    #[serde(default)]
+    pub input_token_cost: f64,
+    /// Output token price per unit.
+    #[serde(default)]
+    pub output_token_cost: f64,
+    /// Model context window.
+    #[serde(default)]
+    pub context_window: u64,
+    /// Model name.
+    #[serde(default)]
+    pub model: String,
+    /// Provider name.
+    #[serde(default)]
+    pub provider: String,
+    /// Working directory the session ran in.
+    #[serde(default)]
+    pub working_dir: String,
+    /// Permission entries the user accepted permanently.
+    #[serde(default)]
+    pub permission_allowlist: Vec<PermissionAllowEntry>,
+    /// Next tool-call id counter.
+    #[serde(default)]
+    pub next_tool_call_id: u64,
+    /// Active prompt when the session was last saved.
+    #[serde(default)]
+    pub prompt: Option<PromptRef>,
+    /// Fields this SDK version does not know about.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl SessionRecord {
+    /// Last message, if any.
+    pub fn last_message(&self) -> Option<&SessionMessageRecord> {
+        self.messages.last()
+    }
+
+    /// Input plus output tokens.
+    pub fn total_tokens(&self) -> u64 {
+        self.total_input_tokens
+            .saturating_add(self.total_output_tokens)
+    }
+
+    /// Every tool call recorded in the session.
+    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolRecord> {
+        self.messages
+            .iter()
+            .filter_map(|message| message.tool.as_ref())
+            .filter(|tool| tool.is_call())
+    }
+
+    /// Every tool result recorded in the session.
+    pub fn tool_results(&self) -> impl Iterator<Item = &ToolRecord> {
+        self.messages
+            .iter()
+            .filter_map(|message| message.tool.as_ref())
+            .filter(|tool| tool.is_result())
+    }
+
+    /// Every subagent tool call recorded in the session.
+    pub fn subagent_calls(&self) -> impl Iterator<Item = &ToolRecord> {
+        self.messages
+            .iter()
+            .filter_map(|message| message.tool.as_ref())
+            .filter(|tool| tool.is_subagent_call())
+    }
+}
+
+/// One stored conversation message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionMessageRecord {
+    /// `user` / `assistant` / whatever a later version adds.
+    #[serde(default)]
+    pub role: MessageRole,
+    /// Message text.
+    #[serde(default)]
+    pub content: String,
+    /// Rough token count.
+    #[serde(default)]
+    pub estimated_tokens: u64,
+    /// Structured tool payload, when this message is a tool call or result.
+    #[serde(default)]
+    pub tool: Option<ToolRecord>,
+    /// Fields this SDK version does not know about.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl SessionMessageRecord {
+    /// Whether this message records a tool call.
+    pub fn is_tool_call(&self) -> bool {
+        self.tool.as_ref().is_some_and(ToolRecord::is_call)
+    }
+
+    /// Whether this message records a tool result.
+    pub fn is_tool_result(&self) -> bool {
+        self.tool.as_ref().is_some_and(ToolRecord::is_result)
+    }
+}
+
+/// A structured tool record stored alongside a message.
+///
+/// The variants mirror zerostack's untagged `ToolRecord` JSON. Unknown shapes
+/// are kept in [`ToolRecord::Unknown`] so a newer format still round-trips.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolRecord {
+    /// A tool call requested by the model.
+    Call {
+        /// Call id.
+        id: u64,
+        /// Tool name.
+        name: String,
+        /// Complete argument JSON.
+        args: Value,
+    },
+    /// A tool result returned to the model.
+    Result {
+        /// Id of the call this result belongs to.
+        call_id: u64,
+        /// Tool name.
+        name: String,
+        /// Whether the stored content is truncated.
+        #[serde(default)]
+        truncated: bool,
+        /// Path to the full output when it was truncated.
+        #[serde(default)]
+        full_output_path: Option<String>,
+    },
+    /// A tool call made by a subagent.
+    SubagentCall {
+        /// Id of the enclosing `task` call.
+        parent_call_id: u64,
+        /// Tool name.
+        name: String,
+        /// Complete argument JSON.
+        args: Value,
+    },
+    /// A tool record shape this SDK version does not know.
+    Unknown(Value),
+}
+
+impl ToolRecord {
+    /// Tool name, when the record has one.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            ToolRecord::Call { name, .. }
+            | ToolRecord::Result { name, .. }
+            | ToolRecord::SubagentCall { name, .. } => Some(name),
+            ToolRecord::Unknown(_) => None,
+        }
+    }
+
+    /// Argument JSON for call records.
+    pub fn args(&self) -> Option<&Value> {
+        match self {
+            ToolRecord::Call { args, .. } | ToolRecord::SubagentCall { args, .. } => Some(args),
+            ToolRecord::Result { .. } | ToolRecord::Unknown(_) => None,
+        }
+    }
+
+    /// Whether this is a model tool call.
+    pub fn is_call(&self) -> bool {
+        matches!(self, ToolRecord::Call { .. })
+    }
+
+    /// Whether this is a tool result.
+    pub fn is_result(&self) -> bool {
+        matches!(self, ToolRecord::Result { .. })
+    }
+
+    /// Whether this is a subagent tool call.
+    pub fn is_subagent_call(&self) -> bool {
+        matches!(self, ToolRecord::SubagentCall { .. })
+    }
+}
+
+/// One context compaction.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompactionRecord {
+    /// Summary text.
+    #[serde(default)]
+    pub summary: String,
+    /// Index of the first message kept after compaction.
+    #[serde(default)]
+    pub first_kept_index: usize,
+    /// Number of messages summarized away.
+    #[serde(default)]
+    pub summarized_count: usize,
+    /// Tokens saved by the compaction.
+    #[serde(default)]
+    pub token_savings: u64,
+    /// Creation timestamp.
+    #[serde(default)]
+    pub created_at: String,
+    /// Fields this SDK version does not know about.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One permanently accepted permission.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PermissionAllowEntry {
+    /// Tool name.
+    #[serde(default)]
+    pub tool: String,
+    /// Permission pattern.
+    #[serde(default)]
+    pub pattern: String,
+    /// Fields this SDK version does not know about.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The prompt active when a session was last saved.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptRef {
+    /// Prompt name.
+    #[serde(default)]
+    pub name: String,
+    /// Where the prompt content came from.
+    #[serde(default)]
+    pub source: PromptSource,
+    /// Fields this SDK version does not know about.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Read-only handle on a zerostack `sessions` directory.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    dir: PathBuf,
+}
+
+impl SessionStore {
+    /// Resolve the directory zerostack itself would use.
+    pub fn discover() -> Self {
+        Self {
+            dir: data_dir().join("sessions"),
+        }
+    }
+
+    /// Resolve the directory from a child [`Command`]'s environment.
+    ///
+    /// Uses the last `ZS_DATA_DIR` set on the command (the same value the
+    /// child will see), then `XDG_DATA_HOME`, then
+    /// [`SessionStore::discover`]. A `~` in `ZS_DATA_DIR` is expanded against
+    /// the child's `HOME`.
+    pub fn for_command(command: &Command) -> Self {
+        if let Some(value) = child_env(command, "ZS_DATA_DIR")
+            && !value.is_empty()
+        {
+            let home = child_env(command, "HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            return Self {
+                dir: expand_tilde_with_home(PathBuf::from(value), home).join("sessions"),
+            };
+        }
+        if let Some(xdg) = child_env(command, "XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return Self {
+                dir: PathBuf::from(xdg).join("zerostack/sessions"),
+            };
+        }
+        Self::discover()
+    }
+
+    /// Use `<data_dir>/sessions` explicitly (not `<data_dir>` itself).
+    pub fn at(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: data_dir.into().join("sessions"),
+        }
+    }
+
+    /// Use a `sessions` directory verbatim.
+    pub fn from_sessions_dir(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// The directory scanned.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Load one session by exact id.
+    pub fn load(&self, id: &str) -> Result<SessionRecord> {
+        let path = self.dir.join(format!("{id}.json"));
+        let json = std::fs::read_to_string(&path)?;
+        serde_json::from_str(&json).map_err(|e| {
+            crate::Error::Protocol(format!("session {} is unreadable: {e}", path.display()))
+        })
+    }
+
+    /// Sessions ordered newest first by file mtime.
+    pub fn list_recent(&self, limit: usize) -> Result<Vec<SessionRecord>> {
+        let mut files = self.session_files()?;
+        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+        let mut sessions = Vec::new();
+        for (_, path) in files {
+            if sessions.len() >= limit {
+                break;
+            }
+            // Unreadable files must not consume a slot in the result.
+            if let Some(session) = self.read_skipping_bad(&path) {
+                sessions.push(session);
+            }
+        }
+        Ok(sessions)
+    }
+
+    /// Sessions whose id starts with `prefix`, or whose name contains it
+    /// (case-insensitive) — the same matching zerostack uses for `--session`.
+    pub fn find_by_prefix(&self, prefix: &str) -> Result<Vec<SessionRecord>> {
+        let needle = prefix.to_lowercase();
+        let mut found: Vec<SessionRecord> = self
+            .session_files()?
+            .into_iter()
+            .filter(|(_, path)| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.starts_with(prefix))
+            })
+            .filter_map(|(_, path)| self.read_skipping_bad(&path))
+            .collect();
+        if found.is_empty() {
+            found = self
+                .session_files()?
+                .into_iter()
+                .filter_map(|(_, path)| self.read_skipping_bad(&path))
+                .filter(|session| session.name.to_lowercase().contains(&needle))
+                .collect();
+        }
+        found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        found.dedup_by(|a, b| a.id == b.id);
+        Ok(found)
+    }
+
+    /// Resolve exactly one session by id prefix or name.
+    ///
+    /// Returns [`Error::InvalidArgs`] when the input is ambiguous, mirroring
+    /// what a caller can safely do with a `--session` value.
+    pub fn resolve(&self, id_or_name: &str) -> Result<Option<SessionRecord>> {
+        let mut found = self.find_by_prefix(id_or_name)?;
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            _ => {
+                let ids: Vec<_> = found.iter().map(|session| session.id.as_str()).collect();
+                Err(Error::InvalidArgs(format!(
+                    "session {id_or_name:?} is ambiguous: matches {}",
+                    ids.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Session whose `name` matches exactly, ignoring case.
+    ///
+    /// Duplicate names are possible (nothing enforces uniqueness), so the most
+    /// recently updated match wins.
+    pub fn find_by_name(&self, name: &str) -> Result<Option<SessionRecord>> {
+        let needle = name.to_lowercase();
+        let mut matches: Vec<SessionRecord> = self
+            .session_files()?
+            .into_iter()
+            .filter_map(|(_, path)| self.read_skipping_bad(&path))
+            .filter(|session| session.name.to_lowercase() == needle)
+            .collect();
+        matches.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(matches.into_iter().next())
+    }
+
+    /// Wait up to `timeout` for a session with this exact name to appear.
+    pub fn wait_for_name(&self, name: &str, timeout: Duration) -> Result<Option<SessionRecord>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(session) = self.find_by_name(name)? {
+                return Ok(Some(session));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Every readable session, newest first.
+    pub fn list(&self) -> Result<Vec<SessionRecord>> {
+        let mut sessions: Vec<SessionRecord> = self
+            .session_files()?
+            .into_iter()
+            .filter_map(|(_, path)| self.read_skipping_bad(&path))
+            .collect();
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(sessions)
+    }
+
+    fn session_files(&self) -> Result<Vec<(std::time::SystemTime, PathBuf)>> {
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                files.push((mtime, path));
+            }
+        }
+        Ok(files)
+    }
+
+    /// One corrupt session file must not break a listing.
+    fn read_skipping_bad(&self, path: &Path) -> Option<SessionRecord> {
+        let json = match std::fs::read_to_string(path) {
+            Ok(json) => json,
+            Err(e) => {
+                eprintln!("warning: skipping {}: {e}", path.display());
+                return None;
+            }
+        };
+        match serde_json::from_str(&json) {
+            Ok(record) => Some(record),
+            Err(e) => {
+                eprintln!("warning: skipping {}: {e}", path.display());
+                None
+            }
+        }
+    }
+}
+
+/// The data directory zerostack resolves, mirroring `session::storage::data_dir`.
+fn data_dir() -> PathBuf {
+    if let Some(raw) = std::env::var_os("ZS_DATA_DIR")
+        && !raw.is_empty()
+    {
+        return expand_tilde(PathBuf::from(raw));
+    }
+    if let Some(dir) = dirs::data_dir() {
+        return dir.join("zerostack");
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local/share/zerostack")
+}
+
+fn child_env<'a>(command: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
+    command
+        .extra_env()
+        .iter()
+        .rev()
+        .find(|(key, _)| key.as_os_str() == std::ffi::OsStr::new(name))
+        .map(|(_, value)| value.as_os_str())
+}
+
+fn expand_tilde(path: PathBuf) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    expand_tilde_with_home(path, home)
+}
+
+fn expand_tilde_with_home(path: PathBuf, home: Option<PathBuf>) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix('~')) else {
+        return path;
+    };
+    let Some(home) = home else {
+        return path;
+    };
+    home.join(rest.trim_start_matches('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_fields_survive() {
+        let json = r#"{
+            "id": "abc",
+            "name": "sdk",
+            "messages": [{"role": "user", "content": "hi", "future": 1}],
+            "brand_new_top_level": {"x": true}
+        }"#;
+        let record: SessionRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(record.id, "abc");
+        assert_eq!(record.name, "sdk");
+        assert_eq!(record.messages.len(), 1);
+        assert_eq!(record.messages[0].role, "user");
+        assert!(record.extra.contains_key("brand_new_top_level"));
+        assert!(record.messages[0].extra.contains_key("future"));
+    }
+
+    #[test]
+    fn missing_fields_default() {
+        let record: SessionRecord = serde_json::from_str("{}").unwrap();
+        assert!(record.id.is_empty());
+        assert_eq!(record.total_input_tokens, 0);
+        assert!(record.messages.is_empty());
+    }
+
+    #[test]
+    fn tool_records_are_typed_and_unknown_roles_survive() {
+        let json = r#"{
+            "id": "abc",
+            "messages": [
+                {"role": "tool_call", "content": "read", "tool": {"id": 1, "name": "read", "args": {"path": "x"}}},
+                {"role": "tool_result", "content": "ok", "tool": {"call_id": 1, "name": "read", "truncated": true, "full_output_path": "/tmp/x"}},
+                {"role": "future_role", "content": "?"}
+            ]
+        }"#;
+        let record: SessionRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(record.messages[0].role, "tool_call");
+        assert!(record.messages[0].is_tool_call());
+        assert!(record.messages[1].is_tool_result());
+        assert_eq!(record.messages[2].role, "future_role");
+        assert_eq!(record.tool_calls().count(), 1);
+        assert_eq!(record.tool_results().count(), 1);
+    }
+
+    #[test]
+    fn tilde_expands() {
+        assert_eq!(
+            expand_tilde(PathBuf::from("~/x")),
+            PathBuf::from(std::env::var("HOME").unwrap()).join("x")
+        );
+        assert_eq!(expand_tilde(PathBuf::from("/abs")), PathBuf::from("/abs"));
+    }
+}

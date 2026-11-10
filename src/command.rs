@@ -1,0 +1,1046 @@
+//! Typed `zerostack` command line builder.
+//!
+//! Every flag the CLI accepts has a method here, so callers never hand-format
+//! arguments. Argument values that must not appear in logs are tracked and
+//! replaced by `***` in [`Command::redacted_argv`] / `Debug` / `Display`.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+
+use crate::{Binary, Capabilities, Error, Result};
+
+/// How zerostack runs. Only one mode may be selected; setting a mode replaces
+/// the previous one, so an impossible combination cannot be built.
+///
+/// The interactive TUI is modelled but rejected at [`Command::validate`] time:
+/// it needs a terminal, which the SDK does not provide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Terminal UI. Only usable when the SDK process itself has a TTY.
+    #[default]
+    Interactive,
+    /// `-p/--print`: one prompt, print the response, exit.
+    Print,
+    /// `--loop`: headless iterative loop.
+    Loop,
+    /// `--print-config`: print the resolved configuration and exit.
+    PrintConfig,
+}
+
+impl Mode {
+    fn flag(self) -> Option<&'static str> {
+        match self {
+            Mode::Interactive => None,
+            Mode::Print => Some("--print"),
+            Mode::Loop => Some("--loop"),
+            Mode::PrintConfig => Some("--print-config"),
+        }
+    }
+}
+
+/// Permission mode flags, mirroring `src/startup.rs::resolve_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// `-R/--restrictive`: ask for every operation.
+    Restrictive,
+    /// `--read-only`: allow reads, deny the rest.
+    ReadOnly,
+    /// `--guarded`: allow reads, ask for the rest.
+    Guarded,
+    /// `--accept-all`: auto-accept everything inside the working directory.
+    AcceptAll,
+    /// `--yolo`: allow everything but destructive bash commands.
+    Yolo,
+    /// `--dangerously-skip-permissions`: no checks at all.
+    DangerouslySkipPermissions,
+}
+
+impl PermissionMode {
+    fn flag(self) -> &'static str {
+        match self {
+            PermissionMode::Restrictive => "--restrictive",
+            PermissionMode::ReadOnly => "--read-only",
+            PermissionMode::Guarded => "--guarded",
+            PermissionMode::AcceptAll => "--accept-all",
+            PermissionMode::Yolo => "--yolo",
+            PermissionMode::DangerouslySkipPermissions => "--dangerously-skip-permissions",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Arg {
+    text: OsString,
+    secret: bool,
+}
+
+/// A `zerostack` command line: program, arguments, environment and stdio policy.
+///
+/// Builders consume and return `Self`, so they chain:
+///
+/// ```no_run
+/// # use zerostack_client_sdk::{Binary, Command, Mode, PermissionMode};
+/// # fn main() -> zerostack_client_sdk::Result<()> {
+/// let binary = Binary::discover()?;
+/// let cmd = Command::new(&binary)
+///     .mode(Mode::Print)
+///     .permission(PermissionMode::AcceptAll)
+///     .message("summarise the repo");
+/// let argv = cmd.argv()?;
+/// # let _ = argv;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct Command {
+    program: PathBuf,
+    args: Vec<Arg>,
+    cwd: Option<PathBuf>,
+    envs: Vec<(OsString, OsString)>,
+    env_clear: bool,
+    inherit_stdin: bool,
+    mode: Mode,
+    tools: Vec<String>,
+    tools_value: Option<usize>,
+    no_tools: bool,
+    permission_index: Option<usize>,
+    name_index: Option<usize>,
+    session_index: Option<usize>,
+    wt_force: bool,
+    has_worktree: bool,
+}
+
+impl Command {
+    /// Start a command line for `binary`.
+    pub fn new(binary: &Binary) -> Self {
+        Self::from_program(binary.path())
+    }
+
+    /// Same as [`Command::new`], for a bare executable path.
+    pub fn from_program(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            envs: Vec::new(),
+            env_clear: false,
+            inherit_stdin: false,
+            mode: Mode::default(),
+            tools: Vec::new(),
+            tools_value: None,
+            no_tools: false,
+            permission_index: None,
+            name_index: None,
+            session_index: None,
+            wt_force: false,
+            has_worktree: false,
+        }
+    }
+
+    /// Executable path.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Current mode.
+    pub fn mode_flag(&self) -> Mode {
+        self.mode
+    }
+
+    // --- generic escape hatches -------------------------------------------
+
+    /// Append one raw argument.
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(Arg {
+            text: arg.into(),
+            secret: false,
+        });
+        self
+    }
+
+    /// Append one raw argument whose value must never be logged.
+    pub fn secret_arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(Arg {
+            text: arg.into(),
+            secret: true,
+        });
+        self
+    }
+
+    fn flag(mut self, name: &str) -> Self {
+        self.args.push(Arg {
+            text: OsString::from(name),
+            secret: false,
+        });
+        self
+    }
+
+    fn value(mut self, name: &str, value: impl Into<OsString>) -> Self {
+        self.args.push(Arg {
+            text: OsString::from(name),
+            secret: false,
+        });
+        self.args.push(Arg {
+            text: value.into(),
+            secret: false,
+        });
+        self
+    }
+
+    fn secret_value(mut self, name: &str, value: impl Into<OsString>) -> Self {
+        self.args.push(Arg {
+            text: OsString::from(name),
+            secret: false,
+        });
+        self.args.push(Arg {
+            text: value.into(),
+            secret: true,
+        });
+        self
+    }
+
+    // --- run mode ---------------------------------------------------------
+
+    /// Select the run mode (`-p`, `--loop`, or the interactive default).
+    pub fn mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// `-p/--print`.
+    pub fn print(self) -> Self {
+        self.mode(Mode::Print)
+    }
+
+    /// `--loop`.
+    pub fn loop_mode(self) -> Self {
+        self.mode(Mode::Loop)
+    }
+
+    /// `--print-config`: print the resolved configuration and exit.
+    pub fn print_config(self) -> Self {
+        self.mode(Mode::PrintConfig)
+    }
+
+    /// `--pure-stdout`: with `-p`, also dump tool calls/results to stdout.
+    ///
+    /// Off by default: `-p` alone leaves stdout holding only the response
+    /// text. With this flag stdout becomes a human-facing transcript.
+    pub fn pure_stdout(self) -> Self {
+        self.flag("--pure-stdout")
+    }
+
+    /// Positional `[MESSAGE]...` argument.
+    ///
+    /// One argument per call. zerostack joins them with single spaces, so
+    /// passing a multi-word prompt as one argument round-trips unchanged.
+    pub fn message(self, message: impl Into<OsString>) -> Self {
+        self.arg(message)
+    }
+
+    // --- model / provider -------------------------------------------------
+
+    /// `--provider`.
+    pub fn provider(self, provider: impl AsRef<OsStr>) -> Self {
+        self.value("--provider", provider.as_ref().to_os_string())
+    }
+
+    /// `--model`.
+    pub fn model(self, model: impl AsRef<OsStr>) -> Self {
+        self.value("--model", model.as_ref().to_os_string())
+    }
+
+    /// `--quick-model`.
+    pub fn quick_model(self, model: impl AsRef<OsStr>) -> Self {
+        self.value("--quick-model", model.as_ref().to_os_string())
+    }
+
+    /// `--api-key`. Redacted in every rendering of the command line.
+    ///
+    /// The key still appears in the process argument list, where other local
+    /// users can see it. Prefer [`Command::api_key_for_provider`] or
+    /// [`Command::api_key_env`] to pass it through the environment instead.
+    pub fn api_key(self, key: impl AsRef<OsStr>) -> Self {
+        self.secret_value("--api-key", key.as_ref().to_os_string())
+    }
+
+    /// `--max-tokens`.
+    pub fn max_tokens(self, tokens: u64) -> Self {
+        self.value("--max-tokens", tokens.to_string())
+    }
+
+    /// `--max-agent-turns`.
+    pub fn max_agent_turns(self, turns: usize) -> Self {
+        self.value("--max-agent-turns", turns.to_string())
+    }
+
+    /// `--temperature`.
+    pub fn temperature(self, temperature: f64) -> Self {
+        self.value("--temperature", temperature.to_string())
+    }
+
+    // --- prompts ----------------------------------------------------------
+
+    /// `--load-prompt <NAME>` (same as `/prompt`).
+    pub fn prompt_mode(self, name: impl AsRef<OsStr>) -> Self {
+        self.value("--load-prompt", name.as_ref().to_os_string())
+    }
+
+    /// `--prompts-dir <PATH>`, repeatable.
+    pub fn prompts_dir(self, dir: impl AsRef<OsStr>) -> Self {
+        self.value("--prompts-dir", dir.as_ref().to_os_string())
+    }
+
+    // --- permissions / sandbox -------------------------------------------
+
+    /// One `--restrictive`/`--read-only`/… flag.
+    ///
+    /// Permission modes are single-select: a later call replaces the earlier
+    /// flag, so an impossible combination cannot be built.
+    pub fn permission(mut self, mode: PermissionMode) -> Self {
+        match self.permission_index {
+            Some(index) => self.args[index].text = OsString::from(mode.flag()),
+            None => {
+                self.args.push(Arg {
+                    text: OsString::from(mode.flag()),
+                    secret: false,
+                });
+                self.permission_index = Some(self.args.len() - 1);
+            }
+        }
+        self
+    }
+
+    /// `--sandbox`.
+    pub fn sandbox(self, enabled: bool) -> Self {
+        if enabled {
+            self.flag("--sandbox")
+        } else {
+            self
+        }
+    }
+
+    /// `--sandbox-backend <bwrap|zerobox>`.
+    pub fn sandbox_backend(self, backend: impl AsRef<OsStr>) -> Self {
+        self.value("--sandbox-backend", backend.as_ref().to_os_string())
+    }
+
+    /// `--sandbox-required` (implies `--sandbox`).
+    pub fn sandbox_required(self) -> Self {
+        self.flag("--sandbox-required")
+    }
+
+    /// `--sandbox-network[=true|false]`.
+    pub fn sandbox_network(self, enabled: bool) -> Self {
+        // The flag takes an optional value; the `=value` form is the only one
+        // that can express `false`.
+        self.flag(if enabled {
+            "--sandbox-network=true"
+        } else {
+            "--sandbox-network=false"
+        })
+    }
+
+    /// `--sandbox-expose <PATH>`, repeatable.
+    pub fn sandbox_expose(self, path: impl AsRef<OsStr>) -> Self {
+        self.value("--sandbox-expose", path.as_ref().to_os_string())
+    }
+
+    /// `--shell`.
+    pub fn shell(self, shell: impl AsRef<OsStr>) -> Self {
+        self.value("--shell", shell.as_ref().to_os_string())
+    }
+
+    /// `--edit-system <similarity|hashedit>`.
+    pub fn edit_system(self, system: impl AsRef<OsStr>) -> Self {
+        self.value("--edit-system", system.as_ref().to_os_string())
+    }
+
+    // --- MCP / integrations ----------------------------------------------
+
+    /// `--custom-mcp <NAME=COMMAND ...>`, repeatable.
+    pub fn custom_mcp(self, name: impl AsRef<OsStr>, command: impl AsRef<OsStr>) -> Self {
+        let mut joined = name.as_ref().to_os_string();
+        joined.push("=");
+        joined.push(command.as_ref());
+        self.value("--custom-mcp", joined)
+    }
+
+    /// `--custom-mcp-http <NAME=URL>`, repeatable.
+    pub fn custom_mcp_http(self, name: impl AsRef<OsStr>, url: impl AsRef<OsStr>) -> Self {
+        let mut joined = name.as_ref().to_os_string();
+        joined.push("=");
+        joined.push(url.as_ref());
+        self.value("--custom-mcp-http", joined)
+    }
+
+    /// `--disable-lazygit`.
+    pub fn disable_lazygit(self) -> Self {
+        self.flag("--disable-lazygit")
+    }
+
+    // --- advisor ----------------------------------------------------------
+
+    /// `--advisor`: enable the advisor tool.
+    pub fn advisor(self) -> Self {
+        self.flag("--advisor")
+    }
+
+    /// `--advisor-model <MODEL>`.
+    pub fn advisor_model(self, model: impl AsRef<OsStr>) -> Self {
+        self.value("--advisor-model", model.as_ref().to_os_string())
+    }
+
+    /// `--advisor-max-uses <N>`.
+    pub fn advisor_max_uses(self, uses: usize) -> Self {
+        self.value("--advisor-max-uses", uses.to_string())
+    }
+
+    /// `--advisor-human-handoff[=true|false]`.
+    pub fn advisor_human_handoff(self, enabled: bool) -> Self {
+        self.flag(if enabled {
+            "--advisor-human-handoff=true"
+        } else {
+            "--advisor-human-handoff=false"
+        })
+    }
+
+    /// `--advisor-kilobytes-limit <N>`.
+    pub fn advisor_kilobytes_limit(self, kilobytes: u32) -> Self {
+        self.value("--advisor-kilobytes-limit", kilobytes.to_string())
+    }
+
+    // --- hooks ------------------------------------------------------------
+
+    /// `--hooks-test <TOOL>`: dry-run PreToolUse hooks for `tool` and exit.
+    pub fn hooks_test(self, tool: impl AsRef<OsStr>) -> Self {
+        self.value("--hooks-test", tool.as_ref().to_os_string())
+    }
+
+    /// `--hooks-test-input <JSON>`: tool input for [`Command::hooks_test`].
+    pub fn hooks_test_input(self, json: impl AsRef<OsStr>) -> Self {
+        self.value("--hooks-test-input", json.as_ref().to_os_string())
+    }
+
+    // --- tools ------------------------------------------------------------
+
+    /// `-t/--tools a,b,c`. Repeat calls extend the list; the flag is emitted
+    /// once with everything joined.
+    pub fn tools<I, S>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tools.extend(tools.into_iter().map(Into::into));
+        let joined = self.tools.join(",");
+        match self.tools_value {
+            Some(index) => self.args[index].text = OsString::from(joined),
+            None => {
+                self.args.push(Arg {
+                    text: OsString::from("--tools"),
+                    secret: false,
+                });
+                self.args.push(Arg {
+                    text: OsString::from(joined),
+                    secret: false,
+                });
+                self.tools_value = Some(self.args.len() - 1);
+            }
+        }
+        self
+    }
+
+    /// `--no-tools`.
+    pub fn no_tools(mut self) -> Self {
+        self.no_tools = true;
+        self.flag("--no-tools")
+    }
+
+    // --- sessions ---------------------------------------------------------
+
+    /// `--name <NAME>`: the SDK uses this to correlate an instance with its
+    /// on-disk session file.
+    ///
+    /// Single-valued: a later call replaces the earlier name.
+    pub fn name(mut self, name: impl AsRef<OsStr>) -> Self {
+        let value = name.as_ref().to_os_string();
+        match self.name_index {
+            Some(index) => self.args[index].text = value,
+            None => {
+                self = self.value("--name", value);
+                self.name_index = Some(self.args.len() - 1);
+            }
+        }
+        self
+    }
+
+    /// The `--name` value currently configured, if any.
+    pub fn name_value(&self) -> Option<&OsStr> {
+        self.name_index
+            .map(|index| self.args[index].text.as_os_str())
+    }
+
+    /// `--session <ID-PREFIX>`.
+    ///
+    /// Single-valued: a later call replaces the earlier session.
+    pub fn session(mut self, id_prefix: impl AsRef<OsStr>) -> Self {
+        let value = id_prefix.as_ref().to_os_string();
+        match self.session_index {
+            Some(index) => self.args[index].text = value,
+            None => {
+                self = self.value("--session", value);
+                self.session_index = Some(self.args.len() - 1);
+            }
+        }
+        self
+    }
+
+    /// `-c/--continue`.
+    pub fn continue_last(self) -> Self {
+        self.flag("--continue")
+    }
+
+    /// `-r/--resume` (lists recent sessions and exits).
+    pub fn resume(self) -> Self {
+        self.flag("--resume")
+    }
+
+    /// `--no-session`: ephemeral, nothing is written to disk.
+    pub fn no_session(self) -> Self {
+        self.flag("--no-session")
+    }
+
+    // --- output / logging -------------------------------------------------
+
+    /// `--no-color`.
+    pub fn no_color(self) -> Self {
+        self.flag("--no-color")
+    }
+
+    /// `-n/--no-context-files`.
+    pub fn no_context_files(self) -> Self {
+        self.flag("--no-context-files")
+    }
+
+    /// `--no-hooks`.
+    pub fn no_hooks(self) -> Self {
+        self.flag("--no-hooks")
+    }
+
+    /// `-v/--verbose`.
+    pub fn verbose(self) -> Self {
+        self.flag("--verbose")
+    }
+
+    /// `--log-file <PATH>`.
+    pub fn log_file(self, path: impl AsRef<OsStr>) -> Self {
+        self.value("--log-file", path.as_ref().to_os_string())
+    }
+
+    /// `--log-level <LEVEL>`.
+    pub fn log_level(self, level: impl AsRef<OsStr>) -> Self {
+        self.value("--log-level", level.as_ref().to_os_string())
+    }
+
+    /// `--status-socket <PATH>`: run-state signals for external observers.
+    pub fn status_socket(self, path: impl AsRef<OsStr>) -> Self {
+        self.value("--status-socket", path.as_ref().to_os_string())
+    }
+
+    // --- worktrees --------------------------------------------------------
+
+    /// `--worktree <NAME>`.
+    pub fn worktree(mut self, name: impl AsRef<OsStr>) -> Self {
+        self.has_worktree = true;
+        self.value("--worktree", name.as_ref().to_os_string())
+    }
+
+    /// `--parallel` (timestamped worktree, implies `--wt-auto-merge`).
+    pub fn parallel(mut self) -> Self {
+        self.has_worktree = true;
+        self.flag("--parallel")
+    }
+
+    /// `--wt-auto-merge`.
+    pub fn wt_auto_merge(self) -> Self {
+        self.flag("--wt-auto-merge")
+    }
+
+    /// `--wt-base-dir <PATH>`.
+    pub fn wt_base_dir(self, path: impl AsRef<OsStr>) -> Self {
+        self.value("--wt-base-dir", path.as_ref().to_os_string())
+    }
+
+    /// `--wt-force`.
+    pub fn wt_force(mut self) -> Self {
+        self.wt_force = true;
+        self.flag("--wt-force")
+    }
+
+    // --- loop -------------------------------------------------------------
+
+    /// `--loop-prompt <TEXT>`.
+    pub fn loop_prompt(self, prompt: impl AsRef<OsStr>) -> Self {
+        self.value("--loop-prompt", prompt.as_ref().to_os_string())
+    }
+
+    /// `--loop-plan <PATH>`.
+    pub fn loop_plan(self, path: impl AsRef<OsStr>) -> Self {
+        self.value("--loop-plan", path.as_ref().to_os_string())
+    }
+
+    /// `--loop-max <N>`.
+    pub fn loop_max(self, iterations: u32) -> Self {
+        self.value("--loop-max", iterations.to_string())
+    }
+
+    /// `--loop-run <CMD>`: validation command run after each iteration.
+    pub fn loop_run(self, cmd: impl AsRef<OsStr>) -> Self {
+        self.value("--loop-run", cmd.as_ref().to_os_string())
+    }
+
+    // --- secrets ----------------------------------------------------------
+
+    /// Pass an API key through an environment variable instead of argv.
+    ///
+    /// This is the safe spelling: `--api-key` is visible to other users in
+    /// `ps`/`htop`, while an environment variable is not.
+    pub fn api_key_env(self, env_var: impl Into<OsString>, key: impl AsRef<OsStr>) -> Self {
+        self.env(env_var, key.as_ref().to_os_string())
+    }
+
+    /// Pass an API key through the provider's documented environment variable.
+    ///
+    /// Unknown providers are left unchanged; use [`Command::api_key_env`] with
+    /// the custom provider's configured `api_key_env` instead.
+    pub fn api_key_for_provider(self, provider: impl AsRef<str>, key: impl AsRef<OsStr>) -> Self {
+        match provider_api_key_env(provider.as_ref()) {
+            Some(var) => self.api_key_env(var, key),
+            None => self,
+        }
+    }
+
+    /// Copy the provider's API key from the SDK process environment into the
+    /// child's environment, when the variable is set.
+    pub fn api_key_from_env(self, provider: impl AsRef<str>) -> Self {
+        match provider_api_key_env(provider.as_ref()) {
+            Some(var) => match std::env::var_os(var) {
+                Some(value) => self.api_key_env(var, value),
+                None => self,
+            },
+            None => self,
+        }
+    }
+
+    // --- process environment ---------------------------------------------
+
+    /// Working directory for the child process.
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Set one environment variable for the child.
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+
+    /// Start from an empty environment. Pairs with explicit [`Command::env`] calls.
+    pub fn env_clear(mut self) -> Self {
+        self.env_clear = true;
+        self
+    }
+
+    /// `ZS_DATA_DIR` for the child: session files, tool outputs, logs.
+    pub fn data_dir(self, dir: impl AsRef<OsStr>) -> Self {
+        self.env("ZS_DATA_DIR", dir.as_ref().to_os_string())
+    }
+
+    /// `ZS_CONFIG_DIR` for the child.
+    pub fn config_dir(self, dir: impl AsRef<OsStr>) -> Self {
+        self.env("ZS_CONFIG_DIR", dir.as_ref().to_os_string())
+    }
+
+    /// `HOME` for the child.
+    pub fn home(self, dir: impl AsRef<OsStr>) -> Self {
+        self.env("HOME", dir.as_ref().to_os_string())
+    }
+
+    /// `ZS_PROMPTS_DIR` for the child.
+    pub fn prompts_env_dir(self, dir: impl AsRef<OsStr>) -> Self {
+        self.env("ZS_PROMPTS_DIR", dir.as_ref().to_os_string())
+    }
+
+    /// Let the child read the SDK's stdin. Off by default: zerostack asks
+    /// first-run questions on stdin, and a headless driver must not block on
+    /// them.
+    pub fn inherit_stdin(mut self) -> Self {
+        self.inherit_stdin = true;
+        self
+    }
+
+    // --- rendering --------------------------------------------------------
+
+    /// Whether this command contains `flag` (exact or `flag=value`).
+    pub fn has_flag(&self, flag: &str) -> bool {
+        if self.mode.flag() == Some(flag) {
+            return true;
+        }
+        self.args.iter().any(|arg| {
+            let text = arg.text.to_string_lossy();
+            text == flag
+                || text
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    }
+
+    /// Reject combinations that cannot mean anything.
+    ///
+    /// Runs before every spawn, so an invalid command never starts a process.
+    pub fn validate(&self) -> Result<()> {
+        if self.no_tools && !self.tools.is_empty() {
+            return Err(Error::InvalidArgs(
+                "`--tools` and `--no-tools` are mutually exclusive".into(),
+            ));
+        }
+        if self.wt_force && !self.has_worktree {
+            return Err(Error::InvalidArgs(
+                "`--wt-force` only applies to `--worktree`/`--parallel`".into(),
+            ));
+        }
+        if self.mode == Mode::Interactive {
+            return Err(Error::InvalidArgs(
+                "interactive mode needs a terminal; the SDK drives `--print` and `--loop` only"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check every feature-gated flag in this command against `binary`.
+    ///
+    /// Unlike the per-spawn `--loop` check, this is the full preflight: it
+    /// names the Cargo feature to rebuild with instead of letting clap reject
+    /// the flag with an opaque error.
+    pub fn check(&self, binary: &Binary) -> Result<()> {
+        self.check_capabilities(binary.capabilities()?)
+    }
+
+    /// [`Command::check`] against the binary at [`Command::program`].
+    pub fn check_binary(&self) -> Result<()> {
+        self.check(&Binary::at(self.program()))
+    }
+
+    /// [`Command::check`] against already-probed capabilities.
+    pub fn check_capabilities(&self, capabilities: &Capabilities) -> Result<()> {
+        self.validate()?;
+        for (flag, feature) in feature_flags() {
+            if self.has_flag(flag) {
+                capabilities.require(flag, feature)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-fatal hints about flags that are valid but have no effect.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.has_flag("--sandbox-network")
+            && !self.has_flag("--sandbox")
+            && !self.has_flag("--sandbox-required")
+        {
+            warnings.push(
+                "`--sandbox-network` has no effect without `--sandbox` or `--sandbox-required`"
+                    .into(),
+            );
+        }
+        if self.has_flag("--wt-auto-merge")
+            && !self.has_flag("--worktree")
+            && !self.has_flag("--parallel")
+        {
+            warnings.push("`--wt-auto-merge` has no effect without a worktree".into());
+        }
+        warnings
+    }
+
+    /// The validated, fully-quoted-free argv, program first.
+    pub fn argv(&self) -> Result<Vec<OsString>> {
+        self.validate()?;
+        if self.mode == Mode::Interactive {
+            // unreachable: validate() already rejected it
+            return Err(Error::InvalidArgs(
+                "interactive mode is not supported".into(),
+            ));
+        }
+        let mut argv = Vec::with_capacity(self.args.len() + 2);
+        argv.push(self.program.as_os_str().to_os_string());
+        if let Some(flag) = self.mode.flag() {
+            argv.push(OsString::from(flag));
+        }
+        argv.extend(self.args.iter().map(|a| a.text.clone()));
+        Ok(argv)
+    }
+
+    /// Same as [`Command::argv`] with secret values replaced by `***`.
+    pub fn redacted_argv(&self) -> Vec<String> {
+        let mut argv = vec![self.program.display().to_string()];
+        argv.extend(mode_flag_strings(self.mode));
+        argv.extend(self.args.iter().map(|a| {
+            if a.secret {
+                "***".to_string()
+            } else {
+                a.text.to_string_lossy().into_owned()
+            }
+        }));
+        argv
+    }
+
+    /// One-line, shell-ish rendering safe to log.
+    pub fn redacted_command_line(&self) -> String {
+        self.redacted_argv()
+            .iter()
+            .map(|a| quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A `std::process::Command` for this argv and environment, with stdio
+    /// left for the caller to set.
+    pub fn std_command(&self) -> Result<StdCommand> {
+        let argv = self.argv()?;
+        let mut cmd = StdCommand::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        if let Some(dir) = &self.cwd {
+            cmd.current_dir(dir);
+        }
+        if self.env_clear {
+            cmd.env_clear();
+        }
+        for (key, value) in &self.envs {
+            cmd.env(key, value);
+        }
+        cmd.stdin(if self.inherit_stdin {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
+        Ok(cmd)
+    }
+
+    /// Environment the child will see, on top of the inherited one.
+    pub fn extra_env(&self) -> &[(OsString, OsString)] {
+        &self.envs
+    }
+
+    /// Working directory for the child, if set.
+    pub fn working_dir(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    /// Whether the child inherits stdin.
+    pub fn inherits_stdin(&self) -> bool {
+        self.inherit_stdin
+    }
+}
+
+impl fmt::Debug for Command {
+    /// Never prints secret argument values.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Command")
+            .field("argv", &self.redacted_argv())
+            .field("cwd", &self.cwd)
+            .field("inherits_stdin", &self.inherit_stdin)
+            .finish()
+    }
+}
+
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.redacted_command_line())
+    }
+}
+
+fn mode_flag_strings(mode: Mode) -> Vec<String> {
+    mode.flag().map(String::from).into_iter().collect()
+}
+
+/// Minimal shell quoting so a redacted command line stays copy-pasteable.
+fn quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+/// Environment variable zerostack reads for a provider's API key.
+///
+/// This mirrors `ProviderKind::env_var` in zerostack's `auth.rs`. Custom
+/// providers may define a different `api_key_env`; use [`Command::api_key_env`]
+/// for those.
+pub fn provider_api_key_env(provider: &str) -> Option<&'static str> {
+    match provider.to_ascii_lowercase().as_str() {
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "openai" | "custom" => Some("OPENAI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "gemini" | "google" => Some("GEMINI_API_KEY"),
+        "ollama" => Some("OLLAMA_API_KEY"),
+        "opencode-zen" | "opencode-go" => Some("OPENCODE_API_KEY"),
+        _ => None,
+    }
+}
+
+/// CLI flag -> Cargo feature that must be compiled into the binary.
+fn feature_flags() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("--loop", "loop"),
+        ("--loop-prompt", "loop"),
+        ("--loop-plan", "loop"),
+        ("--loop-max", "loop"),
+        ("--loop-run", "loop"),
+        ("--status-socket", "status-signals"),
+        ("--worktree", "git-worktree"),
+        ("--parallel", "git-worktree"),
+        ("--wt-auto-merge", "git-worktree"),
+        ("--wt-base-dir", "git-worktree"),
+        ("--wt-force", "git-worktree"),
+        ("--custom-mcp", "mcp"),
+        ("--custom-mcp-http", "mcp"),
+        ("--advisor", "advisor"),
+        ("--advisor-model", "advisor"),
+        ("--advisor-max-uses", "advisor"),
+        ("--advisor-human-handoff", "advisor"),
+        ("--advisor-kilobytes-limit", "advisor"),
+        ("--no-hooks", "hooks"),
+        ("--hooks-test", "hooks"),
+        ("--hooks-test-input", "hooks"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd() -> Command {
+        Command::from_program("/usr/bin/zerostack")
+    }
+
+    #[test]
+    fn print_mode_prepends_flag() {
+        let argv = cmd().print().message("hello world").argv().unwrap();
+        assert_eq!(
+            argv,
+            [
+                OsString::from("/usr/bin/zerostack"),
+                OsString::from("--print"),
+                OsString::from("hello world"),
+            ]
+        );
+    }
+
+    #[test]
+    fn loop_mode_replaces_print() {
+        let c = cmd().print().loop_mode();
+        assert_eq!(c.mode_flag(), Mode::Loop);
+        assert_eq!(c.redacted_argv(), ["/usr/bin/zerostack", "--loop"]);
+    }
+
+    #[test]
+    fn secret_values_are_redacted() {
+        let c = cmd().print().api_key("sk-or-v1-DEADBEEF").model("m");
+        let redacted = c.redacted_command_line();
+        assert!(!redacted.contains("DEADBEEF"), "{redacted}");
+        assert!(redacted.contains("***"), "{redacted}");
+        assert!(format!("{c:?}").contains("***"));
+        // The real argv still carries it, for the child only.
+        assert!(
+            c.argv()
+                .unwrap()
+                .contains(&OsString::from("sk-or-v1-DEADBEEF"))
+        );
+    }
+
+    #[test]
+    fn name_and_session_are_single_valued() {
+        let c = cmd()
+            .print()
+            .name("first")
+            .name("second")
+            .session("aaa")
+            .session("bbb");
+        assert_eq!(c.name_value(), Some(OsStr::new("second")));
+        let argv = c.redacted_argv();
+        assert_eq!(argv.iter().filter(|arg| *arg == "--name").count(), 1);
+        assert_eq!(argv.iter().filter(|arg| *arg == "--session").count(), 1);
+        assert!(argv.contains(&"second".to_string()));
+        assert!(argv.contains(&"bbb".to_string()));
+    }
+
+    #[test]
+    fn tools_are_comma_joined() {
+        let c = cmd().print().tools(["read", "write"]).tools(["bash"]);
+        assert_eq!(
+            c.redacted_argv(),
+            [
+                "/usr/bin/zerostack",
+                "--print",
+                "--tools",
+                "read,write,bash",
+            ]
+        );
+    }
+
+    #[test]
+    fn sandbox_network_expresses_false() {
+        let on = cmd().sandbox_network(true).redacted_argv();
+        let off = cmd().sandbox_network(false).redacted_argv();
+        assert!(on.contains(&"--sandbox-network=true".to_string()));
+        assert!(off.contains(&"--sandbox-network=false".to_string()));
+    }
+
+    #[test]
+    fn rejects_tools_and_no_tools() {
+        let err = cmd()
+            .print()
+            .tools(["read"])
+            .no_tools()
+            .validate()
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgs(_)));
+    }
+
+    #[test]
+    fn rejects_wt_force_alone() {
+        let err = cmd().print().wt_force().validate().unwrap_err();
+        assert!(matches!(err, Error::InvalidArgs(_)));
+        assert!(cmd().print().worktree("x").wt_force().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_interactive_mode() {
+        let err = cmd().validate().unwrap_err();
+        assert!(matches!(err, Error::InvalidArgs(_)));
+        assert!(cmd().print().validate().is_ok());
+    }
+
+    #[test]
+    fn stdin_is_null_by_default() {
+        let c = cmd().print();
+        assert!(!c.inherits_stdin());
+        assert!(c.inherit_stdin().inherits_stdin());
+    }
+
+    #[test]
+    fn quoting_survives_spaces_and_quotes() {
+        assert_eq!(quote("plain"), "plain");
+        assert_eq!(quote("two words"), "'two words'");
+        assert_eq!(quote("it's"), r"'it'\''s'");
+    }
+}

@@ -1,0 +1,235 @@
+//! Reading zerostack session files.
+
+mod support;
+
+use std::time::Duration;
+
+use zerostack_client_sdk::{Command, Error, SessionStore};
+
+const SESSION_A: &str = r#"{
+  "id": "aaaaaaaa-1111",
+  "name": "alpha",
+  "messages": [
+    {"role": "user", "content": "hello", "estimated_tokens": 2, "tool": null},
+    {"role": "assistant", "content": "hi", "estimated_tokens": 1, "tool": null}
+  ],
+  "compactions": [],
+  "created_at": "2026-01-01T00:00:00+00:00",
+  "updated_at": "2026-01-01T00:10:00+00:00",
+  "total_input_tokens": 10,
+  "total_output_tokens": 5,
+  "total_cost": 0.25,
+  "model": "deepseek/deepseek-v4-pro",
+  "provider": "openrouter",
+  "working_dir": "/tmp/a",
+  "brand_new_field": {"future": true}
+}"#;
+
+const SESSION_B: &str = r#"{
+  "id": "bbbbbbbb-2222",
+  "name": "beta",
+  "messages": [],
+  "created_at": "2026-01-02T00:00:00+00:00",
+  "updated_at": "2026-01-02T00:10:00+00:00",
+  "model": "m",
+  "provider": "p",
+  "working_dir": "/tmp/b"
+}"#;
+
+fn store() -> (tempfile::TempDir, SessionStore) {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(data.join("sessions/aaaaaaaa-1111.json"), SESSION_A);
+    support::write(data.join("sessions/bbbbbbbb-2222.json"), SESSION_B);
+    support::write(data.join("sessions/broken.json"), "{ not json");
+    support::write(data.join("sessions/notes.txt"), "ignored");
+    let store = SessionStore::at(&data);
+    (dir, store)
+}
+
+#[test]
+fn discover_uses_the_data_dir_layout() {
+    let store = SessionStore::discover();
+    assert!(
+        store.dir().ends_with("sessions"),
+        "{}",
+        store.dir().display()
+    );
+}
+
+#[test]
+fn listing_skips_corrupt_files() {
+    let (_dir, store) = store();
+    let all = store.list().unwrap();
+    assert_eq!(all.len(), 2, "corrupt and non-json entries are skipped");
+    let names: Vec<_> = all.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"alpha"));
+    assert!(names.contains(&"beta"));
+    // Newest first.
+    assert_eq!(all[0].name, "beta");
+}
+
+#[test]
+fn unknown_fields_are_preserved() {
+    let (_dir, store) = store();
+    let alpha = store.load("aaaaaaaa-1111").unwrap();
+    assert_eq!(alpha.name, "alpha");
+    assert_eq!(alpha.total_input_tokens, 10);
+    assert_eq!(alpha.total_cost, 0.25);
+    assert_eq!(alpha.messages.len(), 2);
+    assert!(alpha.extra.contains_key("brand_new_field"));
+    assert_eq!(alpha.last_message().unwrap().content, "hi");
+}
+
+#[test]
+fn prefix_and_name_lookup() {
+    let (_dir, store) = store();
+    let by_prefix = store.find_by_prefix("aaaaaaaa").unwrap();
+    assert_eq!(by_prefix.len(), 1);
+    assert_eq!(by_prefix[0].id, "aaaaaaaa-1111");
+
+    // Falls back to name matching, like `--session`.
+    let by_name = store.find_by_prefix("bet").unwrap();
+    assert_eq!(by_name.len(), 1);
+    assert_eq!(by_name[0].id, "bbbbbbbb-2222");
+
+    let exact = store
+        .find_by_name("ALPHA")
+        .unwrap()
+        .expect("case-insensitive");
+    assert_eq!(exact.id, "aaaaaaaa-1111");
+    assert!(store.find_by_name("nope").unwrap().is_none());
+}
+
+#[test]
+fn list_recent_is_ordered_by_mtime_and_limited() {
+    let (_dir, store) = store();
+    let recent = store.list_recent(1).unwrap();
+    assert_eq!(recent.len(), 1);
+}
+
+#[test]
+fn loading_a_missing_or_corrupt_session_is_an_error() {
+    let (_dir, store) = store();
+    assert!(store.load("missing").is_err());
+    assert!(matches!(
+        store.load("broken"),
+        Err(zerostack_client_sdk::Error::Protocol(_))
+    ));
+}
+
+#[test]
+fn an_empty_store_is_not_an_error() {
+    let dir = support::temp_dir();
+    let store = SessionStore::from_sessions_dir(dir.path().join("nowhere"));
+    assert!(store.list().unwrap().is_empty());
+    assert!(store.list_recent(5).unwrap().is_empty());
+    assert!(store.find_by_prefix("x").unwrap().is_empty());
+}
+
+const TYPED_SESSION: &str = r#"{
+  "id": "cccccccc-3333",
+  "name": "typed",
+  "messages": [
+    {"role": "tool_call", "content": "read x", "tool": {"id": 7, "name": "read", "args": {"path": "x"}}},
+    {"role": "tool_result", "content": "contents", "tool": {"call_id": 7, "name": "read", "truncated": true, "full_output_path": "/tmp/out"}},
+    {"role": "subagent_tool_call", "content": "grep", "tool": {"parent_call_id": 7, "name": "grep", "args": {"pattern": "x"}}},
+    {"role": "future_role", "content": "?"}
+  ],
+  "compactions": [{"summary": "s", "first_kept_index": 2, "summarized_count": 2, "token_savings": 40, "created_at": "now"}],
+  "total_input_tokens": 10,
+  "total_output_tokens": 5,
+  "total_cached_input_tokens": 3,
+  "total_cache_creation_input_tokens": 2,
+  "total_cost": 0.5,
+  "context_window": 128000,
+  "permission_allowlist": [{"tool": "bash", "pattern": "ls *"}],
+  "prompt": {"name": "default", "source": "user_file"},
+  "brand_new_field": true
+}"#;
+
+#[test]
+fn typed_fields_tools_and_prompts_are_exposed() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(data.join("sessions/cccccccc-3333.json"), TYPED_SESSION);
+    let store = SessionStore::at(&data);
+    let session = store.load("cccccccc-3333").unwrap();
+
+    assert_eq!(session.total_tokens(), 15);
+    assert_eq!(session.total_cached_input_tokens, 3);
+    assert_eq!(session.context_window, 128000);
+    assert_eq!(session.permission_allowlist[0].tool, "bash");
+    assert_eq!(session.prompt.as_ref().unwrap().name, "default");
+    assert_eq!(
+        session.prompt.as_ref().unwrap().source,
+        zerostack_client_sdk::PromptSource::UserFile
+    );
+    assert_eq!(session.compactions[0].token_savings, 40);
+    assert!(session.extra.contains_key("brand_new_field"));
+
+    let calls: Vec<_> = session.tool_calls().collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name(), Some("read"));
+    assert_eq!(calls[0].args().unwrap()["path"], "x");
+    assert!(session.tool_results().next().unwrap().is_result());
+    assert_eq!(session.subagent_calls().count(), 1);
+    assert_eq!(session.messages[3].role, "future_role");
+}
+
+#[test]
+fn for_command_uses_the_childs_data_dir() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("child-data");
+    let command = Command::from_program("/bin/true").data_dir(&data);
+
+    let store = SessionStore::for_command(&command);
+    assert_eq!(store.dir(), data.join("sessions"));
+}
+
+#[test]
+fn wait_for_name_polls_until_the_file_appears() {
+    let dir = support::temp_dir();
+    let sessions = dir.path().join("sessions");
+    let store = SessionStore::from_sessions_dir(&sessions);
+    let writer_sessions = sessions.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(75));
+        support::write(
+            writer_sessions.join("dddddddd-4444.json"),
+            r#"{"id": "dddddddd-4444", "name": "appears-later"}"#,
+        );
+    });
+
+    let found = store
+        .wait_for_name("appears-later", Duration::from_secs(2))
+        .unwrap()
+        .expect("file appears before the timeout");
+    writer.join().unwrap();
+    assert_eq!(found.id, "dddddddd-4444");
+    assert!(
+        store
+            .wait_for_name("never", Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn resolve_rejects_ambiguous_prefixes() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(
+        data.join("sessions/aaaa.json"),
+        r#"{"id": "aaaa", "name": "duplicate-one"}"#,
+    );
+    support::write(
+        data.join("sessions/bbbb.json"),
+        r#"{"id": "bbbb", "name": "duplicate-two"}"#,
+    );
+    let store = SessionStore::at(&data);
+
+    let err = store.resolve("duplicate").unwrap_err();
+    assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
+    assert_eq!(store.resolve("aaaa").unwrap().unwrap().id, "aaaa");
+}

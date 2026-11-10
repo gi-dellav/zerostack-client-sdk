@@ -1,0 +1,263 @@
+//! Spawning, capturing, stopping and reaping real processes (stubs).
+
+mod support;
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use zerostack_client_sdk::{
+    Capture, Command, Error, Instance, InstanceState, OutputObserver, SpawnOptions, Stream,
+};
+
+fn cmd(dir: &std::path::Path, body: &str) -> Command {
+    let binary = support::stub(dir, "zerostack", body);
+    Command::new(&binary).print().message("go")
+}
+
+fn alive(pid: u32) -> bool {
+    // `kill(pid, 0)` succeeds while the pid exists and is not reapable.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[test]
+fn captures_stdout_stderr_and_exit_code() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "sleep 0.1\necho out\necho err >&2\nexit 3");
+
+    let mut instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+    assert_eq!(instance.state(), InstanceState::Starting);
+    let (status, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+
+    assert_eq!(status.code, Some(3));
+    assert!(!status.success);
+    assert_eq!(output.stdout, "out\n");
+    assert_eq!(output.stderr, "err\n");
+    assert!(!output.truncated);
+    assert_eq!(instance.state(), InstanceState::Exited);
+    assert_eq!(instance.exit_status().unwrap().code, Some(3));
+}
+
+#[test]
+fn output_is_capped_and_flagged() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "printf 'abcdefghij'");
+    let mut instance = Instance::spawn(
+        &command,
+        SpawnOptions {
+            max_output_bytes: 4,
+            ..SpawnOptions::default()
+        },
+    )
+    .unwrap();
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(output.stdout, "abcd");
+    assert!(output.truncated);
+}
+
+#[test]
+fn capture_to_files_keeps_output_out_of_memory() {
+    let dir = support::temp_dir();
+    let logs = dir.path().join("logs");
+    let command = cmd(dir.path(), "echo hello-file");
+
+    let mut instance = Instance::spawn(&command, SpawnOptions::default().files_in(&logs)).unwrap();
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(output.stdout, "hello-file\n");
+
+    let written: Vec<_> = std::fs::read_dir(&logs)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(written.len(), 2, "stdout and stderr files: {written:?}");
+    assert!(written.iter().any(|name| name.ends_with(".stdout")));
+}
+
+#[test]
+fn terminate_returns_within_the_grace_period() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "exec sleep 30");
+    let mut instance = Instance::spawn(
+        &command,
+        SpawnOptions {
+            termination_grace: Duration::from_secs(2),
+            ..SpawnOptions::default()
+        },
+    )
+    .unwrap();
+    let pid = instance.pid();
+
+    let started = Instant::now();
+    instance.terminate().unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "terminate took {elapsed:?}"
+    );
+    assert_eq!(instance.state(), InstanceState::Exited);
+    assert!(!alive(pid), "child must be reaped");
+}
+
+#[test]
+fn dropping_an_instance_kills_and_reaps_it() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "exec sleep 30");
+    let pid = {
+        let instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+        instance.pid()
+    };
+    // Give the kernel a moment to finish the reap.
+    for _ in 0..100 {
+        if !alive(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!alive(pid), "dropping an instance must not leave a child");
+}
+
+#[test]
+fn wait_times_out_and_kills_the_child() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "exec sleep 30");
+    let mut instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+    let pid = instance.pid();
+
+    let err = instance.wait(Some(Duration::from_millis(150))).unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "{err}");
+    assert_eq!(instance.state(), InstanceState::Exited);
+    assert!(!alive(pid));
+}
+
+#[test]
+fn status_socket_reports_run_state_for_a_spawned_instance() {
+    let dir = support::temp_dir();
+    let socket = dir.path().join("sock/run.sock");
+    let command = cmd(dir.path(), "sleep 1");
+
+    let mut instance =
+        Instance::spawn(&command, SpawnOptions::default().status_socket(&socket)).unwrap();
+    assert_eq!(instance.state(), InstanceState::Starting);
+
+    let mut stream = UnixStream::connect(&socket).expect("status socket is bound");
+    stream.write_all(b"start\n").unwrap();
+
+    let mut observed = InstanceState::Starting;
+    for _ in 0..200 {
+        observed = instance.poll().unwrap();
+        if observed == InstanceState::Working {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(observed, InstanceState::Working);
+
+    instance.terminate().unwrap();
+    assert_eq!(instance.state(), InstanceState::Exited);
+}
+
+#[test]
+fn session_name_is_forwarded_as_the_name_flag() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), r#"for arg in "$@"; do echo "arg=$arg"; done"#);
+    let mut instance = Instance::spawn(
+        &command,
+        SpawnOptions {
+            capture: Capture::Piped,
+            session_name: Some("sdk-name".into()),
+            ..SpawnOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(instance.session_name(), Some("sdk-name"));
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert!(output.stdout.contains("arg=--name"), "{}", output.stdout);
+    assert!(output.stdout.contains("arg=sdk-name"), "{}", output.stdout);
+}
+
+#[test]
+fn output_observer_sees_both_streams_from_the_first_byte() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "echo out\necho err >&2");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observer = OutputObserver::new({
+        let seen = Arc::clone(&seen);
+        move |event| seen.lock().unwrap().push(event)
+    });
+
+    let mut instance =
+        Instance::spawn(&command, SpawnOptions::default().output_observer(observer)).unwrap();
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(output.stdout, "out\n");
+    assert_eq!(output.stderr, "err\n");
+
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|event| event.stream == Stream::Stdout && event.text.contains("out")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|event| event.stream == Stream::Stderr && event.text.contains("err")),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn subscribe_output_receives_chunks_produced_after_the_subscription() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "sleep 0.2\necho late");
+    let mut instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+    let events = instance.subscribe_output();
+
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(output.stdout, "late\n");
+
+    let mut chunks = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        chunks.push((event.stream, event.text));
+    }
+    assert!(
+        chunks
+            .iter()
+            .any(|(stream, text)| *stream == Stream::Stdout && text.contains("late")),
+        "{chunks:?}"
+    );
+}
+
+#[test]
+fn wait_for_state_follows_status_signals() {
+    let dir = support::temp_dir();
+    let socket = dir.path().join("sock/state.sock");
+    let command = cmd(dir.path(), "exec sleep 5");
+    let mut instance =
+        Instance::spawn(&command, SpawnOptions::default().status_socket(&socket)).unwrap();
+
+    let mut stream = UnixStream::connect(&socket).expect("status socket is bound");
+    stream.write_all(b"start\n").unwrap();
+
+    let state = instance
+        .wait_for_state(InstanceState::Working, Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(state, InstanceState::Working);
+
+    instance.terminate().unwrap();
+}
+
+#[test]
+fn exit_status_reports_the_terminating_signal_and_duration() {
+    let dir = support::temp_dir();
+    let command = cmd(dir.path(), "exec sleep 30");
+    let mut instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+
+    instance.kill().unwrap();
+    let status = instance.exit_status().unwrap();
+    assert_eq!(status.signal, Some(libc::SIGKILL));
+    assert!(status.code.is_none());
+    assert!(instance.duration().is_some());
+}

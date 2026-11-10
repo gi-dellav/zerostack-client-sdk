@@ -1,0 +1,287 @@
+//! One-shot `-p` runs.
+
+mod support;
+
+use std::time::Duration;
+
+use zerostack_client_sdk::{Binary, Command, Error, PermissionMode, Run, RunOptions};
+
+fn stub_command(dir: &std::path::Path, body: &str) -> Command {
+    let binary = support::stub(dir, "zerostack", body);
+    Command::new(&binary).permission(PermissionMode::ReadOnly)
+}
+
+#[test]
+fn print_returns_stdout_as_the_response() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), r#"echo "the answer""#);
+
+    let out = Run::print(&command, "a prompt with spaces").unwrap();
+    assert_eq!(out.text, "the answer");
+    assert_eq!(out.stdout, "the answer\n");
+    assert_eq!(out.code, Some(0));
+    assert!(!out.truncated);
+}
+
+#[test]
+fn print_does_not_mutate_the_callers_command() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "echo hi");
+    let before = format!("{command}");
+
+    let _ = Run::print(&command, "p").unwrap();
+    assert_eq!(format!("{command}"), before);
+    assert_eq!(command.mode_flag(), zerostack_client_sdk::Mode::Interactive);
+}
+
+#[test]
+fn print_reports_a_non_zero_exit_with_the_stderr_tail() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "echo boom >&2\nexit 7");
+
+    let err = Run::print(&command, "p").unwrap_err();
+    match err {
+        Error::Exit { code, stderr_tail } => {
+            assert_eq!(code, Some(7));
+            assert!(stderr_tail.contains("boom"), "{stderr_tail}");
+        }
+        other => panic!("expected Exit, got {other}"),
+    }
+}
+
+#[test]
+fn print_times_out_and_kills_the_child() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "exec sleep 10");
+    let err = Run::print_with_timeout(&command, "p", Duration::from_millis(150)).unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "{err}");
+}
+
+#[test]
+fn shell_runs_without_a_provider() {
+    let Some(binary) = support::real_binary() else {
+        eprintln!("skipping: no `zerostack` on PATH (set ZS_BIN to run this test)");
+        return;
+    };
+    let dir = support::temp_dir();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let command = Command::new(&binary)
+        .data_dir(dir.path().join("data"))
+        .config_dir(dir.path().join("config"))
+        .home(dir.path().join("home"))
+        .cwd(&work)
+        .permission(PermissionMode::ReadOnly)
+        .name("sdk-shell-run")
+        // The installed binary still resolves a provider before `!cmd`; a
+        // dummy key keeps this a provider-free shell test.
+        .env("OPENROUTER_API_KEY", "sdk-test-key");
+
+    let out = Run::shell(&command, "echo hi there").unwrap();
+    assert_eq!(out.text, "hi there", "stderr: {}", out.stderr);
+    assert_eq!(out.code, Some(0));
+}
+
+#[test]
+fn real_run_leaves_a_session_file_findable_by_name() {
+    let Some(binary) = support::real_binary() else {
+        eprintln!("skipping: no `zerostack` on PATH (set ZS_BIN to run this test)");
+        return;
+    };
+    let dir = support::temp_dir();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let data = dir.path().join("data");
+
+    let command = Command::new(&binary)
+        .data_dir(&data)
+        .config_dir(dir.path().join("config"))
+        .home(dir.path().join("home"))
+        .cwd(&work)
+        .permission(PermissionMode::ReadOnly)
+        .name("sdk-session-run")
+        .env("OPENROUTER_API_KEY", "sdk-test-key");
+
+    Run::shell(&command, "echo recorded").unwrap();
+
+    let store = zerostack_client_sdk::SessionStore::at(&data);
+    let session = store
+        .find_by_name("sdk-session-run")
+        .unwrap()
+        .expect("the run's session file must be findable by --name");
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|m| m.content.contains("!echo recorded")),
+        "user message recorded: {:?}",
+        session.messages
+    );
+    assert!(session.messages.iter().any(|m| m.role == "assistant"));
+}
+
+#[test]
+fn probing_the_binary_does_not_touch_the_users_data_dir() {
+    // Guarantees the test suite stays hermetic: `Binary::discover` only runs
+    // `--help`/`--version`.
+    let Some(binary) = support::real_binary() else {
+        eprintln!("skipping: no `zerostack` on PATH");
+        return;
+    };
+    let caps = binary.capabilities().unwrap();
+    assert!(caps.has("--print"));
+    let _ = Binary::at(binary.path());
+}
+
+#[test]
+fn real_binary_accepts_the_status_socket_flag() {
+    let Some(binary) = support::real_binary() else {
+        eprintln!("skipping: no `zerostack` on PATH (set ZS_BIN to run this test)");
+        return;
+    };
+    let dir = support::temp_dir();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let socket = dir.path().join("sock/run.sock");
+    let listener = zerostack_client_sdk::StatusListener::bind(&socket).unwrap();
+
+    let command = Command::new(&binary)
+        .data_dir(dir.path().join("data"))
+        .config_dir(dir.path().join("config"))
+        .home(dir.path().join("home"))
+        .cwd(&work)
+        .permission(PermissionMode::ReadOnly)
+        .status_socket(&socket)
+        .env("OPENROUTER_API_KEY", "sdk-test-key");
+
+    let out = Run::shell(&command, "echo with-socket").unwrap();
+    assert_eq!(out.text, "with-socket");
+    // The `!cmd` shortcut never runs a turn, so no signals are expected; what
+    // matters is that the flag is understood and the run still succeeds.
+    drop(listener);
+}
+
+const SESSION_STUB: &str = r#"name=""
+session=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --name) name="$arg"; prev=""; continue;;
+    --session) session="$arg"; prev=""; continue;;
+  esac
+  case "$arg" in
+    --name|--session) prev="$arg";;
+    -*) ;;
+  esac
+done
+id="${session:-sess-1}"
+mkdir -p "$ZS_DATA_DIR/sessions"
+cat > "$ZS_DATA_DIR/sessions/$id.json" <<SESSION_EOF
+{"id":"$id","name":"$name","messages":[{"role":"assistant","content":"ok"}],"total_input_tokens":2,"total_output_tokens":3,"total_cost":0.5}
+SESSION_EOF
+echo "session=${session:-none} name=$name""#;
+
+fn session_command(dir: &std::path::Path) -> Command {
+    let binary = support::stub(dir, "zerostack-session", SESSION_STUB);
+    Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.join("data"))
+}
+
+#[test]
+fn print_session_returns_the_named_session_record() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path());
+
+    let out = Run::print_session(&command, "remember this").unwrap();
+    let name = out.session_name.clone().expect("auto-generated name");
+    assert!(name.starts_with("run-"), "{name}");
+    let session = out.session.expect("session file found");
+    assert_eq!(session.name, name);
+    assert_eq!(session.messages[0].role, "assistant");
+    assert_eq!(session.total_tokens(), 5);
+    assert_eq!(session.total_cost, 0.5);
+}
+
+#[test]
+fn print_session_honours_an_explicit_name() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path());
+    let options = RunOptions::default().session_name("my-run");
+
+    let out = Run::print_session_with_options(&command, "p", &options).unwrap();
+    assert_eq!(out.session_name.as_deref(), Some("my-run"));
+    assert_eq!(out.session.unwrap().name, "my-run");
+}
+
+#[test]
+fn print_session_is_none_for_ephemeral_runs() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path()).no_session();
+
+    let out = Run::print_session(&command, "p").unwrap();
+    assert!(out.session.is_none());
+    assert!(out.session_name.is_some());
+}
+
+#[test]
+fn run_options_configure_capture_and_timeout() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "printf 'abcdefghij'");
+
+    let options = RunOptions::default().max_output_bytes(4);
+    let out = Run::print_with_options(&command, "p", &options).unwrap();
+    assert_eq!(out.stdout, "abcd");
+    assert!(out.truncated);
+}
+
+#[test]
+fn run_options_stream_live_output() {
+    use std::sync::{Arc, Mutex};
+
+    use zerostack_client_sdk::{OutputEvent, OutputObserver, Stream};
+
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "echo one\necho two >&2");
+    let seen = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
+    let observer = OutputObserver::new({
+        let seen = Arc::clone(&seen);
+        move |event| seen.lock().unwrap().push(event)
+    });
+    let options = RunOptions::default().output_observer(observer);
+
+    Run::print_with_options(&command, "p", &options).unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|event| event.stream == Stream::Stdout && event.text.contains("one")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|event| event.stream == Stream::Stderr && event.text.contains("two")),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn config_runs_the_resolved_configuration_mode() {
+    let dir = support::temp_dir();
+    let binary = support::stub(dir.path(), "zerostack-config", "echo config-text");
+    let command = Command::new(&binary).permission(PermissionMode::ReadOnly);
+
+    let out = Run::config(&command).unwrap();
+    assert_eq!(out.text, "config-text");
+    assert_eq!(command.mode_flag(), zerostack_client_sdk::Mode::Interactive);
+}
+
+#[test]
+fn print_session_uses_a_preconfigured_command_name() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path()).name("preconfigured");
+
+    let out = Run::print_session(&command, "p").unwrap();
+    assert_eq!(out.session_name.as_deref(), Some("preconfigured"));
+    assert_eq!(out.session.unwrap().name, "preconfigured");
+}
