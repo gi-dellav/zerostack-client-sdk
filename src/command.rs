@@ -82,6 +82,8 @@ struct Arg {
     text: OsString,
     secret: bool,
     kind: ArgKind,
+    /// Long flag this argument is the value of, when built by [`Command::value`].
+    name: Option<OsString>,
 }
 
 /// A `zerostack` command line: program, arguments, environment and stdio policy.
@@ -104,6 +106,7 @@ struct Arg {
 #[derive(Clone)]
 pub struct Command {
     program: PathBuf,
+    binary: Option<Binary>,
     args: Vec<Arg>,
     cwd: Option<PathBuf>,
     envs: Vec<(OsString, OsString)>,
@@ -116,20 +119,30 @@ pub struct Command {
     permission_index: Option<usize>,
     name_index: Option<usize>,
     session_index: Option<usize>,
+    status_socket_index: Option<usize>,
     wt_force: bool,
     has_worktree: bool,
 }
 
 impl Command {
     /// Start a command line for `binary`.
+    ///
+    /// The binary (and its cached capability probe) is retained, so automatic
+    /// preflight before spawning does not re-probe on every run.
     pub fn new(binary: &Binary) -> Self {
-        Self::from_program(binary.path())
+        Self {
+            binary: Some(binary.clone()),
+            ..Self::from_program(binary.path())
+        }
     }
 
     /// Same as [`Command::new`], for a bare executable path.
+    ///
+    /// No [`Binary`] is retained, so spawning probes the executable afresh.
     pub fn from_program(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            binary: None,
             args: Vec::new(),
             cwd: None,
             envs: Vec::new(),
@@ -142,6 +155,7 @@ impl Command {
             permission_index: None,
             name_index: None,
             session_index: None,
+            status_socket_index: None,
             wt_force: false,
             has_worktree: false,
         }
@@ -165,6 +179,7 @@ impl Command {
             text: arg.into(),
             secret: false,
             kind: ArgKind::Flag,
+            name: None,
         });
         self
     }
@@ -175,6 +190,7 @@ impl Command {
             text: arg.into(),
             secret: true,
             kind: ArgKind::Value,
+            name: None,
         });
         self
     }
@@ -184,34 +200,25 @@ impl Command {
             text: OsString::from(name),
             secret: false,
             kind: ArgKind::Flag,
+            name: None,
         });
         self
     }
 
-    fn value(mut self, name: &str, value: impl Into<OsString>) -> Self {
-        self.args.push(Arg {
-            text: OsString::from(name),
-            secret: false,
-            kind: ArgKind::Flag,
-        });
-        self.args.push(Arg {
-            text: value.into(),
-            secret: false,
-            kind: ArgKind::Value,
-        });
-        self
+    fn value(self, name: &str, value: impl Into<OsString>) -> Self {
+        self.typed_value(name, value, false)
     }
 
-    fn secret_value(mut self, name: &str, value: impl Into<OsString>) -> Self {
-        self.args.push(Arg {
-            text: OsString::from(name),
-            secret: false,
-            kind: ArgKind::Flag,
-        });
+    fn secret_value(self, name: &str, value: impl Into<OsString>) -> Self {
+        self.typed_value(name, value, true)
+    }
+
+    fn typed_value(mut self, name: &str, value: impl Into<OsString>, secret: bool) -> Self {
         self.args.push(Arg {
             text: value.into(),
-            secret: true,
+            secret,
             kind: ArgKind::Value,
+            name: Some(OsString::from(name)),
         });
         self
     }
@@ -259,6 +266,7 @@ impl Command {
             text: message.into(),
             secret: false,
             kind: ArgKind::Positional,
+            name: None,
         });
         self
     }
@@ -330,6 +338,7 @@ impl Command {
                     text: OsString::from(mode.flag()),
                     secret: false,
                     kind: ArgKind::Flag,
+                    name: None,
                 });
                 self.permission_index = Some(self.args.len() - 1);
             }
@@ -463,14 +472,10 @@ impl Command {
             Some(index) => self.args[index].text = OsString::from(joined),
             None => {
                 self.args.push(Arg {
-                    text: OsString::from("--tools"),
-                    secret: false,
-                    kind: ArgKind::Flag,
-                });
-                self.args.push(Arg {
                     text: OsString::from(joined),
                     secret: false,
                     kind: ArgKind::Value,
+                    name: Some(OsString::from("--tools")),
                 });
                 self.tools_value = Some(self.args.len() - 1);
             }
@@ -523,6 +528,12 @@ impl Command {
         self
     }
 
+    /// The `--session` value currently configured, if any.
+    pub fn session_value(&self) -> Option<&OsStr> {
+        self.session_index
+            .map(|index| self.args[index].text.as_os_str())
+    }
+
     /// `-c/--continue`.
     pub fn continue_last(self) -> Self {
         self.flag("--continue")
@@ -571,8 +582,26 @@ impl Command {
     }
 
     /// `--status-socket <PATH>`: run-state signals for external observers.
-    pub fn status_socket(self, path: impl AsRef<OsStr>) -> Self {
-        self.value("--status-socket", path.as_ref().to_os_string())
+    ///
+    /// Single-valued: a later call replaces the earlier path, so a listener
+    /// configured through [`SpawnOptions`](crate::SpawnOptions) overrides one
+    /// already set on the command instead of passing the flag twice.
+    pub fn status_socket(mut self, path: impl AsRef<OsStr>) -> Self {
+        let value = path.as_ref().to_os_string();
+        match self.status_socket_index {
+            Some(index) => self.args[index].text = value,
+            None => {
+                self = self.value("--status-socket", value);
+                self.status_socket_index = Some(self.args.len() - 1);
+            }
+        }
+        self
+    }
+
+    /// The `--status-socket` value currently configured, if any.
+    pub fn status_socket_value(&self) -> Option<&OsStr> {
+        self.status_socket_index
+            .map(|index| self.args[index].text.as_os_str())
     }
 
     // --- worktrees --------------------------------------------------------
@@ -715,15 +744,19 @@ impl Command {
         if self.mode.flag() == Some(flag) {
             return true;
         }
-        self.args.iter().any(|arg| {
-            if arg.kind != ArgKind::Flag {
-                return false;
+        self.args.iter().any(|arg| match arg.kind {
+            ArgKind::Flag => {
+                let text = arg.text.to_string_lossy();
+                text == flag
+                    || text
+                        .strip_prefix(flag)
+                        .is_some_and(|rest| rest.starts_with('='))
             }
-            let text = arg.text.to_string_lossy();
-            text == flag
-                || text
-                    .strip_prefix(flag)
-                    .is_some_and(|rest| rest.starts_with('='))
+            ArgKind::Value => arg
+                .name
+                .as_deref()
+                .is_some_and(|name| name == OsStr::new(flag)),
+            ArgKind::Positional => false,
         })
     }
 
@@ -733,50 +766,77 @@ impl Command {
         })
     }
 
+    fn push_arg(argv: &mut Vec<OsString>, arg: &Arg) {
+        match (&arg.name, arg.kind) {
+            (Some(name), ArgKind::Value) => {
+                let mut joined = name.clone();
+                joined.push("=");
+                joined.push(&arg.text);
+                argv.push(joined);
+            }
+            _ => argv.push(arg.text.clone()),
+        }
+    }
+
+    fn push_redacted_arg(argv: &mut Vec<String>, arg: &Arg) {
+        let text = if arg.secret {
+            "***".to_string()
+        } else {
+            arg.text.to_string_lossy().into_owned()
+        };
+        match (&arg.name, arg.kind) {
+            (Some(name), ArgKind::Value) => {
+                argv.push(format!("{}={text}", name.to_string_lossy()));
+            }
+            _ => argv.push(text),
+        }
+    }
+
     fn extend_argv(&self, argv: &mut Vec<OsString>) {
         if self.needs_end_of_options() {
-            argv.extend(
-                self.args
-                    .iter()
-                    .filter(|arg| arg.kind != ArgKind::Positional)
-                    .map(|arg| arg.text.clone()),
-            );
+            for arg in self
+                .args
+                .iter()
+                .filter(|arg| arg.kind != ArgKind::Positional)
+            {
+                Self::push_arg(argv, arg);
+            }
             argv.push(OsString::from("--"));
-            argv.extend(
-                self.args
-                    .iter()
-                    .filter(|arg| arg.kind == ArgKind::Positional)
-                    .map(|arg| arg.text.clone()),
-            );
+            for arg in self
+                .args
+                .iter()
+                .filter(|arg| arg.kind == ArgKind::Positional)
+            {
+                Self::push_arg(argv, arg);
+            }
         } else {
-            argv.extend(self.args.iter().map(|arg| arg.text.clone()));
+            for arg in &self.args {
+                Self::push_arg(argv, arg);
+            }
         }
     }
 
     fn extend_redacted_argv(&self, argv: &mut Vec<String>) {
-        let render = |arg: &Arg| {
-            if arg.secret {
-                "***".to_string()
-            } else {
-                arg.text.to_string_lossy().into_owned()
-            }
-        };
         if self.needs_end_of_options() {
-            argv.extend(
-                self.args
-                    .iter()
-                    .filter(|arg| arg.kind != ArgKind::Positional)
-                    .map(render),
-            );
+            for arg in self
+                .args
+                .iter()
+                .filter(|arg| arg.kind != ArgKind::Positional)
+            {
+                Self::push_redacted_arg(argv, arg);
+            }
             argv.push("--".to_string());
-            argv.extend(
-                self.args
-                    .iter()
-                    .filter(|arg| arg.kind == ArgKind::Positional)
-                    .map(render),
-            );
+            for arg in self
+                .args
+                .iter()
+                .filter(|arg| arg.kind == ArgKind::Positional)
+            {
+                Self::push_redacted_arg(argv, arg);
+            }
         } else {
-            argv.extend(self.args.iter().map(render));
+            for arg in &self.args {
+                Self::push_redacted_arg(argv, arg);
+            }
         }
     }
 
@@ -803,23 +863,32 @@ impl Command {
         Ok(())
     }
 
-    /// Check every feature-gated flag in this command against `binary`.
+    /// Check the command against `binary`: validity, minimum version, and
+    /// every feature-gated flag.
     ///
     /// Unlike the per-spawn `--loop` check, this is the full preflight: it
     /// names the Cargo feature to rebuild with instead of letting clap reject
     /// the flag with an opaque error.
     pub fn check(&self, binary: &Binary) -> Result<()> {
+        self.validate()?;
         self.check_capabilities(binary.capabilities()?)
     }
 
-    /// [`Command::check`] against the binary at [`Command::program`].
+    /// [`Command::check`] against this command's binary.
+    ///
+    /// A binary retained by [`Command::new`] reuses its cached probe; a bare
+    /// [`Command::from_program`] probes the executable each time.
     pub fn check_binary(&self) -> Result<()> {
-        self.check(&Binary::at(self.program()))
+        match &self.binary {
+            Some(binary) => self.check(binary),
+            None => self.check(&Binary::at(self.program())),
+        }
     }
 
     /// [`Command::check`] against already-probed capabilities.
     pub fn check_capabilities(&self, capabilities: &Capabilities) -> Result<()> {
         self.validate()?;
+        capabilities.ensure_min_version()?;
         for (flag, feature) in feature_flags() {
             if self.has_flag(flag) {
                 capabilities.require(flag, feature)?;
@@ -1044,8 +1113,9 @@ mod tests {
         assert!(
             c.argv()
                 .unwrap()
-                .contains(&OsString::from("sk-or-v1-DEADBEEF"))
+                .contains(&OsString::from("--api-key=sk-or-v1-DEADBEEF"))
         );
+        assert!(c.redacted_argv().contains(&"--api-key=***".to_string()));
     }
 
     #[test]
@@ -1057,11 +1127,35 @@ mod tests {
             .session("aaa")
             .session("bbb");
         assert_eq!(c.name_value(), Some(OsStr::new("second")));
+        assert_eq!(c.session_value(), Some(OsStr::new("bbb")));
         let argv = c.redacted_argv();
-        assert_eq!(argv.iter().filter(|arg| *arg == "--name").count(), 1);
-        assert_eq!(argv.iter().filter(|arg| *arg == "--session").count(), 1);
-        assert!(argv.contains(&"second".to_string()));
-        assert!(argv.contains(&"bbb".to_string()));
+        assert_eq!(
+            argv.iter().filter(|arg| arg.starts_with("--name=")).count(),
+            1
+        );
+        assert_eq!(
+            argv.iter()
+                .filter(|arg| arg.starts_with("--session="))
+                .count(),
+            1
+        );
+        assert!(argv.contains(&"--name=second".to_string()));
+        assert!(argv.contains(&"--session=bbb".to_string()));
+    }
+
+    #[test]
+    fn status_socket_is_single_valued() {
+        let c = cmd()
+            .print()
+            .status_socket("/tmp/old.sock")
+            .status_socket("/tmp/new.sock");
+        let argv = c.argv().unwrap();
+        let sockets: Vec<_> = argv
+            .iter()
+            .filter(|arg| arg.to_string_lossy().starts_with("--status-socket="))
+            .collect();
+        assert_eq!(sockets.len(), 1, "{argv:?}");
+        assert_eq!(sockets[0], OsStr::new("--status-socket=/tmp/new.sock"));
     }
 
     #[test]
@@ -1069,12 +1163,7 @@ mod tests {
         let c = cmd().print().tools(["read", "write"]).tools(["bash"]);
         assert_eq!(
             c.redacted_argv(),
-            [
-                "/usr/bin/zerostack",
-                "--print",
-                "--tools",
-                "read,write,bash",
-            ]
+            ["/usr/bin/zerostack", "--print", "--tools=read,write,bash",]
         );
     }
 
@@ -1133,10 +1222,8 @@ mod tests {
             [
                 OsString::from("/usr/bin/zerostack"),
                 OsString::from("--print"),
-                OsString::from("--model"),
-                OsString::from("m"),
-                OsString::from("--tools"),
-                OsString::from("read"),
+                OsString::from("--model=m"),
+                OsString::from("--tools=read"),
                 OsString::from("--"),
                 OsString::from("-1 + 1?"),
             ]
@@ -1146,14 +1233,31 @@ mod tests {
             [
                 "/usr/bin/zerostack",
                 "--print",
-                "--model",
-                "m",
-                "--tools",
-                "read",
+                "--model=m",
+                "--tools=read",
                 "--",
                 "-1 + 1?",
             ]
         );
+    }
+
+    #[test]
+    fn dash_leading_values_use_the_equals_form() {
+        let c = cmd()
+            .print()
+            .name("-name")
+            .session("-session")
+            .api_key("-secret")
+            .model("-model");
+        let argv = c.argv().unwrap();
+        assert!(argv.contains(&OsString::from("--name=-name")));
+        assert!(argv.contains(&OsString::from("--session=-session")));
+        assert!(argv.contains(&OsString::from("--api-key=-secret")));
+        assert!(argv.contains(&OsString::from("--model=-model")));
+
+        let redacted = c.redacted_argv();
+        assert!(redacted.contains(&"--api-key=***".to_string()));
+        assert!(!redacted.iter().any(|arg| arg.contains("-secret")));
     }
 
     #[test]
@@ -1177,7 +1281,10 @@ mod tests {
         assert!(c.has_flag("--model"));
         assert!(c.has_flag("--print"));
 
-        let caps = Capabilities::default();
+        let caps = Capabilities {
+            version: Some(crate::MIN_ZEROSTACK_VERSION.into()),
+            ..Capabilities::default()
+        };
         assert!(c.check_capabilities(&caps).is_ok());
     }
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use zerostack_client_sdk::{Binary, Command, Error, PermissionMode, Run, RunOptions};
 
 fn stub_command(dir: &std::path::Path, body: &str) -> Command {
-    let binary = support::stub(dir, "zerostack", body);
+    let binary = support::stub_with_version(dir, "zerostack", body);
     Command::new(&binary).permission(PermissionMode::ReadOnly)
 }
 
@@ -37,7 +37,7 @@ fn print_does_not_mutate_the_callers_command() {
 #[test]
 fn prompts_starting_with_a_dash_are_passed_verbatim() {
     let dir = support::temp_dir();
-    let binary = support::stub(
+    let binary = support::stub_with_version(
         dir.path(),
         "zerostack-args",
         r#"for arg in "$@"; do echo "arg=$arg"; done"#,
@@ -188,14 +188,10 @@ fn real_binary_accepts_the_status_socket_flag() {
 
 const SESSION_STUB: &str = r#"name=""
 session=""
-prev=""
 for arg in "$@"; do
-  case "$prev" in
-    --name) name="$arg"; prev=""; continue;;
-    --session) session="$arg"; prev=""; continue;;
-  esac
   case "$arg" in
-    --name|--session) prev="$arg";;
+    --name=*) name="${arg#--name=}";;
+    --session=*) session="${arg#--session=}";;
     -*) ;;
   esac
 done
@@ -207,7 +203,7 @@ SESSION_EOF
 echo "session=${session:-none} name=$name""#;
 
 fn session_command(dir: &std::path::Path) -> Command {
-    let binary = support::stub(dir, "zerostack-session", SESSION_STUB);
+    let binary = support::stub_with_version(dir, "zerostack-session", SESSION_STUB);
     Command::new(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
@@ -249,6 +245,45 @@ fn print_session_treats_an_empty_name_as_unset() {
     let name = out.session_name.clone().expect("auto-generated name");
     assert!(name.starts_with("run-"), "{name}");
     assert_eq!(out.session.expect("session file found").name, name);
+}
+
+#[test]
+fn print_session_with_a_reused_name_returns_the_new_session() {
+    let dir = support::temp_dir();
+    support::write(
+        dir.path().join("data/sessions/old.json"),
+        r#"{"id": "old-session", "name": "reused", "updated_at": "2026-01-01T00:00:00+00:00"}"#,
+    );
+    let command = session_command(dir.path());
+    let options = RunOptions::default().session_name("reused");
+
+    let out = Run::print_session_with_options(&command, "p", &options).unwrap();
+    let session = out.session.expect("the new session must be found");
+    assert_eq!(session.id, "sess-1");
+    assert_eq!(session.name, "reused");
+}
+
+#[test]
+fn print_session_does_not_return_an_old_session_with_the_same_name() {
+    let dir = support::temp_dir();
+    support::write(
+        dir.path().join("data/sessions/old.json"),
+        r#"{"id": "old-session", "name": "reused", "updated_at": "2026-01-01T00:00:00+00:00"}"#,
+    );
+    let binary = support::stub_with_version(
+        dir.path(),
+        "zerostack-no-session",
+        "echo no session written",
+    );
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"));
+    let options = RunOptions::default()
+        .session_name("reused")
+        .session_timeout(Duration::from_millis(100));
+
+    let out = Run::print_session_with_options(&command, "p", &options).unwrap();
+    assert!(out.session.is_none(), "{:?}", out.session);
 }
 
 #[test]
@@ -304,7 +339,7 @@ fn run_options_stream_live_output() {
 #[test]
 fn config_runs_the_resolved_configuration_mode() {
     let dir = support::temp_dir();
-    let binary = support::stub(dir.path(), "zerostack-config", "echo config-text");
+    let binary = support::stub_with_version(dir.path(), "zerostack-config", "echo config-text");
     let command = Command::new(&binary).permission(PermissionMode::ReadOnly);
 
     let out = Run::config(&command).unwrap();
@@ -343,4 +378,117 @@ fn print_session_uses_a_preconfigured_command_name() {
     let out = Run::print_session(&command, "p").unwrap();
     assert_eq!(out.session_name.as_deref(), Some("preconfigured"));
     assert_eq!(out.session.unwrap().name, "preconfigured");
+}
+
+const RESUME_STUB: &str = r#"session=""
+name=""
+for arg in "$@"; do
+  case "$arg" in
+    --session=*) session="${arg#--session=}";;
+    --name=*) name="${arg#--name=}";;
+    -*) ;;
+  esac
+done
+if [ -n "$session" ]; then
+  id="$session"
+  # Like zerostack, resuming keeps the stored name and ignores --name.
+  name=$(sed -n 's/.*"name":[[:space:]]*"\([^"]*\)".*/\1/p' "$ZS_DATA_DIR/sessions/$id.json")
+else
+  id="new-session"
+fi
+mkdir -p "$ZS_DATA_DIR/sessions"
+printf '{"id":"%s","name":"%s","messages":[]}' "$id" "$name" > "$ZS_DATA_DIR/sessions/$id.json"
+echo "session=$id name=$name""#;
+
+#[test]
+fn print_session_resumes_by_session_id() {
+    let dir = support::temp_dir();
+    support::write(
+        dir.path().join("data/sessions/old-session.json"),
+        r#"{"id": "old-session", "name": "kept", "messages": []}"#,
+    );
+    let binary = support::stub_with_version(dir.path(), "zerostack-resume", RESUME_STUB);
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"))
+        .session("old-session");
+
+    let out = Run::print_session(&command, "p").unwrap();
+    let session = out.session.expect("the resumed session must be found");
+    assert_eq!(session.id, "old-session");
+    assert_eq!(session.name, "kept");
+    assert_eq!(out.session_name.as_deref(), Some("kept"));
+    // Resuming correlates by id; an auto-generated --name must not be sent.
+    assert!(
+        !out.output.stdout.contains("name=run-"),
+        "{}",
+        out.output.stdout
+    );
+}
+
+#[test]
+fn print_session_follows_a_relative_data_dir_into_the_child_cwd() {
+    let dir = support::temp_dir();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let binary = support::stub_with_version(dir.path(), "zerostack-relative-data", SESSION_STUB);
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .cwd(&work)
+        .data_dir("data");
+
+    let out = Run::print_session(&command, "p").unwrap();
+    assert!(out.session.is_some(), "{out:?}");
+    assert!(
+        work.join("data/sessions").is_dir(),
+        "the stub writes relative to its cwd"
+    );
+}
+
+const CONTINUE_STUB: &str = r#"name=""
+session=""
+cont=""
+for arg in "$@"; do
+  case "$arg" in
+    --name=*) name="${arg#--name=}";;
+    --session=*) session="${arg#--session=}";;
+    --continue) cont=1;;
+    -*) ;;
+  esac
+done
+if [ -n "$cont" ]; then
+  newest=$(ls -t "$ZS_DATA_DIR"/sessions/*.json 2>/dev/null | head -n 1)
+  if [ -n "$newest" ]; then
+    session=$(basename "$newest" .json)
+    # Continuing keeps the stored name and ignores --name.
+    name=$(sed -n 's/.*"name":[[:space:]]*"\([^"]*\)".*/\1/p' "$newest")
+  fi
+fi
+id="${session:-new-session}"
+mkdir -p "$ZS_DATA_DIR/sessions"
+printf '{"id":"%s","name":"%s","messages":[{"role":"assistant","content":"ok"}]}' "$id" "$name" > "$ZS_DATA_DIR/sessions/$id.json"
+echo "session=$id name=$name""#;
+
+#[test]
+fn print_session_continues_the_most_recent_session() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(
+        data.join("sessions/recent-session.json"),
+        r#"{"id": "recent-session", "name": "", "messages": []}"#,
+    );
+    let binary = support::stub_with_version(dir.path(), "zerostack-continue", CONTINUE_STUB);
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(&data)
+        .continue_last();
+
+    let out = Run::print_session(&command, "p").unwrap();
+    let session = out.session.expect("the continued session must be found");
+    assert_eq!(session.id, "recent-session");
+    assert!(
+        !out.output.stdout.contains("name=run-"),
+        "{}",
+        out.output.stdout
+    );
 }

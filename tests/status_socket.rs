@@ -95,6 +95,60 @@ fn a_stale_socket_file_does_not_block_binding() {
 }
 
 #[test]
+fn binding_refuses_a_regular_file() {
+    let dir = support::temp_dir();
+    let path = dir.path().join("not-a-socket");
+    std::fs::write(&path, "keep me").unwrap();
+
+    let err = StatusListener::bind(&path).unwrap_err();
+    assert!(
+        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
+}
+
+#[test]
+fn binding_refuses_a_live_socket() {
+    let dir = support::temp_dir();
+    let path = dir.path().join("live.sock");
+    let listener = StatusListener::bind(&path).unwrap();
+
+    let err = StatusListener::bind(&path).unwrap_err();
+    assert!(
+        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        "{err}"
+    );
+
+    // The original listener was not unlinked and still works.
+    let events = listener.subscribe();
+    send(&path, "start");
+    assert_eq!(recv(&events), Signal::Start);
+}
+
+#[test]
+fn binding_refuses_a_symlink() {
+    let dir = support::temp_dir();
+    let target = dir.path().join("target");
+    std::fs::write(&target, "keep me").unwrap();
+    let path = dir.path().join("link.sock");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+
+    let err = StatusListener::bind(&path).unwrap_err();
+    assert!(
+        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
 fn dropping_the_listener_unlinks_the_socket() {
     let dir = support::temp_dir();
     let path = dir.path().join("drop.sock");
@@ -107,6 +161,21 @@ fn dropping_the_listener_unlinks_the_socket() {
     // ... and the path is reusable immediately.
     let listener = StatusListener::bind(&path).unwrap();
     assert_eq!(listener.state(), InstanceState::Starting);
+}
+
+#[test]
+fn dropping_an_old_listener_does_not_unlink_a_replacement() {
+    let dir = support::temp_dir();
+    let path = dir.path().join("reused.sock");
+    let old = StatusListener::bind(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let replacement = StatusListener::bind(&path).unwrap();
+
+    drop(old);
+
+    let events = replacement.subscribe();
+    send(&path, "start");
+    assert_eq!(recv(&events), Signal::Start);
 }
 
 #[test]

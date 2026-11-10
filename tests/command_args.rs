@@ -37,7 +37,7 @@ fn arguments_environment_and_cwd_reach_the_child() {
     let data = dir.path().join("data");
     let home = dir.path().join("home");
 
-    let binary = support::stub(dir.path(), "zerostack-echo", ECHO_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
     let cmd = Command::new(&binary)
         .print()
         .message("hello world")
@@ -54,8 +54,7 @@ fn arguments_environment_and_cwd_reach_the_child() {
     );
     assert!(stdout.contains("arg=--print"), "{stdout}");
     assert!(stdout.contains("arg=hello world"), "{stdout}");
-    assert!(stdout.contains("arg=--tools"), "{stdout}");
-    assert!(stdout.contains("arg=read,write"), "{stdout}");
+    assert!(stdout.contains("arg=--tools=read,write"), "{stdout}");
     assert!(stdout.contains("arg=--read-only"), "{stdout}");
     assert!(
         stdout.contains(&format!("data={}", data.display())),
@@ -73,7 +72,7 @@ fn arguments_environment_and_cwd_reach_the_child() {
 #[test]
 fn interactive_mode_never_spawns() {
     let dir = support::temp_dir();
-    let binary = support::stub(dir.path(), "zerostack-exit", "exit 0");
+    let binary = support::stub_with_version(dir.path(), "zerostack-exit", "exit 0");
     let cmd = Command::new(&binary);
     assert_eq!(cmd.mode_flag(), Mode::Interactive);
     let err = Instance::spawn(&cmd, SpawnOptions::default()).unwrap_err();
@@ -83,7 +82,7 @@ fn interactive_mode_never_spawns() {
 #[test]
 fn a_secret_api_key_is_never_logged() {
     let dir = support::temp_dir();
-    let binary = support::stub(dir.path(), "zerostack-echo", ECHO_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
     let cmd = Command::new(&binary)
         .print()
         .api_key("sk-or-v1-SECRET")
@@ -92,13 +91,13 @@ fn a_secret_api_key_is_never_logged() {
     assert!(!logged.contains("SECRET"), "{logged}");
     // The child still receives the real value.
     let stdout = run(cmd);
-    assert!(stdout.contains("arg=sk-or-v1-SECRET"), "{stdout}");
+    assert!(stdout.contains("arg=--api-key=sk-or-v1-SECRET"), "{stdout}");
 }
 
 #[test]
 fn integration_flags_reach_the_child() {
     let dir = support::temp_dir();
-    let binary = support::stub(dir.path(), "zerostack-echo", ECHO_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
     let cmd = Command::new(&binary)
         .print()
         .custom_mcp("fetch", "npx -y server")
@@ -114,23 +113,16 @@ fn integration_flags_reach_the_child() {
 
     let stdout = run(cmd);
     for expected in [
-        "arg=--custom-mcp",
-        "arg=fetch=npx -y server",
-        "arg=--custom-mcp-http",
-        "arg=docs=https://example.com/mcp",
+        "arg=--custom-mcp=fetch=npx -y server",
+        "arg=--custom-mcp-http=docs=https://example.com/mcp",
         "arg=--disable-lazygit",
         "arg=--advisor",
-        "arg=--advisor-model",
-        "arg=reviewer",
-        "arg=--advisor-max-uses",
-        "arg=2",
+        "arg=--advisor-model=reviewer",
+        "arg=--advisor-max-uses=2",
         "arg=--advisor-human-handoff=false",
-        "arg=--advisor-kilobytes-limit",
-        "arg=64",
-        "arg=--hooks-test",
-        "arg=bash",
-        "arg=--hooks-test-input",
-        r#"arg={"command":"ls"}"#,
+        "arg=--advisor-kilobytes-limit=64",
+        "arg=--hooks-test=bash",
+        r#"arg=--hooks-test-input={"command":"ls"}"#,
     ] {
         assert!(stdout.contains(expected), "missing {expected:?}:\n{stdout}");
     }
@@ -139,7 +131,7 @@ fn integration_flags_reach_the_child() {
 #[test]
 fn permission_modes_are_single_select() {
     let dir = support::temp_dir();
-    let binary = support::stub(dir.path(), "zerostack-echo", ECHO_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
     let cmd = Command::new(&binary)
         .print()
         .permission(PermissionMode::ReadOnly)
@@ -153,7 +145,7 @@ fn permission_modes_are_single_select() {
 #[test]
 fn api_keys_can_stay_out_of_argv() {
     let dir = support::temp_dir();
-    let binary = support::stub(dir.path(), "zerostack-echo", ECHO_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
     let cmd = Command::new(&binary)
         .print()
         .api_key_for_provider("openrouter", "sk-or-v1-SECRET");
@@ -191,9 +183,22 @@ fn preflight_names_missing_features() {
 }
 
 #[test]
+fn old_zerostack_versions_are_rejected() {
+    let dir = support::temp_dir();
+    let help = support::help_text(&["--print"]);
+    let binary =
+        support::stub_with_help_version(dir.path(), "zerostack-old", &help, "exit 0", "1.7.9");
+    let cmd = Command::new(&binary).print();
+
+    let err = cmd.check(&binary).unwrap_err();
+    assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+    assert!(err.to_string().contains("1.8.0"), "{err}");
+}
+
+#[test]
 fn warnings_flag_no_op_combinations() {
     let dir = support::temp_dir();
-    let binary = support::stub(dir.path(), "zerostack-echo", ECHO_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
 
     let cmd = Command::new(&binary).print().sandbox_network(true);
     assert_eq!(cmd.warnings().len(), 1);

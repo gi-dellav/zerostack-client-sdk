@@ -16,7 +16,9 @@ use crate::{
 /// same timeouts, capture settings and output observers as a one-shot run.
 ///
 /// The base command must not set `--no-session`: without a session file there
-/// is no history to resume.
+/// is no history to resume, so [`Conversation::new`], [`Conversation::with_name`],
+/// and [`Conversation::resume`] reject such commands with
+/// [`crate::Error::InvalidArgs`].
 #[derive(Debug)]
 pub struct Conversation {
     command: Command,
@@ -29,7 +31,7 @@ pub struct Conversation {
 
 impl Conversation {
     /// Start a new conversation with an automatically generated name.
-    pub fn new(command: &Command) -> Self {
+    pub fn new(command: &Command) -> Result<Self> {
         Self::with_name(command, format!("conv-{}", InstanceId::new()))
     }
 
@@ -37,19 +39,21 @@ impl Conversation {
     ///
     /// The name should be unique; it is how the first turn's session file is
     /// located.
-    pub fn with_name(command: &Command, name: impl Into<String>) -> Self {
-        Self {
+    pub fn with_name(command: &Command, name: impl Into<String>) -> Result<Self> {
+        Self::ensure_sessions(command)?;
+        Ok(Self {
             command: command.clone(),
             name: name.into(),
             session_id: None,
             store: SessionStore::for_command(command),
             options: RunOptions::default(),
             last: None,
-        }
+        })
     }
 
     /// Resume a session by id prefix or name.
     pub fn resume(command: &Command, id_or_name: &str) -> Result<Self> {
+        Self::ensure_sessions(command)?;
         let store = SessionStore::for_command(command);
         let session = store
             .resolve(id_or_name)?
@@ -67,6 +71,15 @@ impl Conversation {
             options: RunOptions::default(),
             last: Some(session),
         })
+    }
+
+    fn ensure_sessions(command: &Command) -> Result<()> {
+        if command.has_flag("--no-session") {
+            return Err(Error::InvalidArgs(
+                "Conversation needs session persistence; remove `--no-session`".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Replace the per-turn run options.

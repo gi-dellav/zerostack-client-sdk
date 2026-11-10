@@ -54,16 +54,61 @@ pub fn stub(dir: &Path, name: &str, body: &str) -> Binary {
     Binary::at(path)
 }
 
+/// Version reported by stubs that need to pass the SDK's minimum check.
+pub const STUB_VERSION: &str = "1.8.0+stub";
+
+/// Feature flags advertised by the default versioned stub.
+const STUB_FLAGS: &[&str] = &[
+    "--print",
+    "--status-socket",
+    "--loop",
+    "--loop-prompt",
+    "--loop-plan",
+    "--loop-max",
+    "--loop-run",
+    "--worktree",
+    "--parallel",
+    "--wt-auto-merge",
+    "--wt-base-dir",
+    "--wt-force",
+    "--custom-mcp",
+    "--custom-mcp-http",
+    "--advisor",
+    "--advisor-model",
+    "--advisor-max-uses",
+    "--advisor-human-handoff",
+    "--advisor-kilobytes-limit",
+    "--no-hooks",
+    "--hooks-test",
+    "--hooks-test-input",
+];
+
+/// A stub that passes preflight and behaves like a real `-p` run otherwise.
+pub fn stub_with_version(dir: &Path, name: &str, body: &str) -> Binary {
+    stub_with_help_version(dir, name, &help_text(STUB_FLAGS), body, STUB_VERSION)
+}
+
 /// A stub that answers `--help` / `--version` with `help` and behaves like a
 /// real `-p` run otherwise (`body`).
 pub fn stub_with_help(dir: &Path, name: &str, help: &str, body: &str) -> Binary {
+    stub_with_help_version(dir, name, help, body, STUB_VERSION)
+}
+
+/// [`stub_with_help`] with an explicit reported version.
+pub fn stub_with_help_version(
+    dir: &Path,
+    name: &str,
+    help: &str,
+    body: &str,
+    version: &str,
+) -> Binary {
     let script = format!(
         r#"case "$1" in
   --help) cat <<'HELP_EOF'
 {help}
 HELP_EOF
     ;;
-  --version|-) echo "zerostack 0.0.0-stub" ;;
+  --version|-) echo "zerostack {version}" ;;
   *) {body} ;;
 esac"#
     );

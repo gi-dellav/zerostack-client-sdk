@@ -26,7 +26,8 @@ fn capabilities_come_from_help() {
     let binary = support::stub_with_help(dir.path(), "zerostack", &help, "exit 0");
 
     let caps = binary.capabilities().unwrap();
-    assert_eq!(caps.version.as_deref(), Some("0.0.0-stub"));
+    assert_eq!(caps.version.as_deref(), Some(support::STUB_VERSION));
+    assert!(caps.ensure_min_version().is_ok());
     assert!(caps.has("--print"));
     assert!(caps.status_signals());
     assert!(caps.mcp());
@@ -78,6 +79,7 @@ fn real_binary_reports_its_capabilities() {
     };
     let caps = binary.capabilities().unwrap();
     assert!(caps.version.is_some(), "version must parse");
+    caps.ensure_min_version().unwrap();
     assert!(caps.has("--print"));
     assert!(caps.has("--status-socket"));
     assert!(caps.has("--help"));

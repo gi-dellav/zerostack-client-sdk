@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::{Command, Error, SessionStore};
 
@@ -187,6 +187,65 @@ fn for_command_uses_the_childs_data_dir() {
     assert_eq!(store.dir(), data.join("sessions"));
 }
 
+#[test]
+fn for_command_resolves_a_relative_data_dir_against_the_child_cwd() {
+    let dir = support::temp_dir();
+    let work = dir.path().join("work");
+    let command = Command::from_program("/bin/true")
+        .cwd(&work)
+        .data_dir("data");
+
+    assert_eq!(
+        SessionStore::for_command(&command).dir(),
+        work.join("data/sessions")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn for_command_matches_the_childs_empty_data_dir_and_relative_xdg() {
+    let dir = support::temp_dir();
+    let work = dir.path().join("work");
+    let home = dir.path().join("home");
+
+    let empty = Command::from_program("/bin/true")
+        .env_clear()
+        .home(&home)
+        .cwd(&work)
+        .env("ZS_DATA_DIR", "");
+    assert_eq!(
+        SessionStore::for_command(&empty).dir(),
+        work.join("sessions"),
+        "an empty ZS_DATA_DIR means the child's cwd"
+    );
+
+    #[cfg(target_os = "macos")]
+    let home_data = home.join("Library/Application Support/zerostack/sessions");
+    #[cfg(not(target_os = "macos"))]
+    let home_data = home.join(".local/share/zerostack/sessions");
+
+    // `dirs` ignores a relative XDG_DATA_HOME, so the child falls back to HOME.
+    let relative_xdg = Command::from_program("/bin/true")
+        .env_clear()
+        .home(&home)
+        .env("XDG_DATA_HOME", "relative-data");
+    assert_eq!(SessionStore::for_command(&relative_xdg).dir(), home_data);
+
+    // A relative HOME is resolved against the child's cwd too.
+    let relative_home = Command::from_program("/bin/true")
+        .env_clear()
+        .cwd(&work)
+        .home("home");
+    #[cfg(target_os = "macos")]
+    let work_home_data = work.join("home/Library/Application Support/zerostack/sessions");
+    #[cfg(not(target_os = "macos"))]
+    let work_home_data = work.join("home/.local/share/zerostack/sessions");
+    assert_eq!(
+        SessionStore::for_command(&relative_home).dir(),
+        work_home_data
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn for_command_follows_the_child_home_and_expands_home_forms() {
@@ -300,6 +359,54 @@ fn prefix_lookup_unions_id_and_name_matches() {
     assert!(ids.contains(&"aaaa".to_string()), "{ids:?}");
     assert!(ids.contains(&"bbbb".to_string()), "{ids:?}");
     assert!(matches!(store.resolve("aaaa"), Err(Error::InvalidArgs(_))));
+}
+
+#[test]
+fn session_ids_cannot_escape_the_store() {
+    let (_dir, store) = store();
+
+    for id in ["../escape", "/etc/passwd", "a/b", "..", "."] {
+        let err = store.load(id).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgs(_)),
+            "{id:?} was not rejected: {err}"
+        );
+    }
+
+    let started = Instant::now();
+    let err = store
+        .wait_for_id("../escape", Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "invalid ids must fail immediately"
+    );
+}
+
+#[test]
+fn wait_for_name_excluding_ignores_older_matches() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(
+        data.join("sessions/old.json"),
+        r#"{"id": "old", "name": "reused", "updated_at": "2026-01-01T00:00:00+00:00"}"#,
+    );
+    let store = SessionStore::at(&data);
+
+    let existing = store.find_all_by_name("reused").unwrap();
+    assert_eq!(existing.len(), 1);
+
+    let started = Instant::now();
+    let found = store
+        .wait_for_name_excluding(
+            "reused",
+            &[existing[0].id.clone()],
+            Duration::from_millis(100),
+        )
+        .unwrap();
+    assert!(found.is_none(), "{found:?}");
+    assert!(started.elapsed() >= Duration::from_millis(90));
 }
 
 #[test]

@@ -120,17 +120,21 @@ pub use unix::StatusListener;
 mod unix {
     use std::io::{BufRead, BufReader};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
     use super::{InstanceState, Signal, apply};
     use crate::{Error, Result};
+
+    /// Per-subscriber queue bound. `dispatch` never blocks: a slow subscriber
+    /// loses signals instead of stalling the accept loop.
+    const SUBSCRIBER_QUEUE: usize = 1024;
 
     /// A bound `--status-socket` endpoint.
     ///
@@ -142,6 +146,9 @@ mod unix {
     #[derive(Debug)]
     pub struct StatusListener {
         path: PathBuf,
+        /// `(dev, ino)` of the socket this listener bound, so `Drop` never
+        /// unlinks a replacement another listener bound at the same path.
+        identity: (u64, u64),
         inner: Arc<Inner>,
         thread: Option<JoinHandle<()>>,
     }
@@ -150,18 +157,19 @@ mod unix {
     struct Inner {
         state: Mutex<InstanceState>,
         changed: Condvar,
-        subs: Mutex<Vec<Sender<Signal>>>,
+        subs: Mutex<Vec<SyncSender<Signal>>>,
         unknown: AtomicU64,
         stop: AtomicBool,
     }
 
     impl StatusListener {
-        /// Bind `path`, replacing a stale socket file left by a crashed peer.
+        /// Bind `path`, replacing only a stale socket left by a crashed peer.
         ///
-        /// Missing parent directories are created with mode 0700; an existing
-        /// parent is left untouched (it may be a shared directory such as
-        /// `/tmp`). The socket file itself is restricted to the owner, since
-        /// connecting to it is what exposes the agent's activity timeline.
+        /// A regular file, symlink, directory, or a live socket at `path` is
+        /// refused. Missing parent directories are created with mode 0700; an
+        /// existing parent is left untouched (it may be a shared directory
+        /// such as `/tmp`). The socket file itself is restricted to the owner,
+        /// since connecting to it exposes the agent's activity timeline.
         pub fn bind(path: impl Into<PathBuf>) -> Result<Self> {
             let path = path.into();
             if let Some(parent) = path.parent()
@@ -173,17 +181,43 @@ mod unix {
                 builder.mode(0o700);
                 builder.create(parent)?;
             }
-            // A crashed listener leaves the inode behind; every later signal
-            // would then be dropped with ECONNREFUSED.
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
+            // Replace only a stale socket. Never follow symlinks or unlink a
+            // regular file, and never steal a socket another listener owns.
+            match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Io(e)),
+                Ok(metadata) => {
+                    if !metadata.file_type().is_socket() {
+                        return Err(Error::InvalidArgs(format!(
+                            "status socket path {} exists and is not a socket",
+                            path.display()
+                        )));
+                    }
+                    match UnixStream::connect(&path) {
+                        Ok(_) => {
+                            return Err(Error::InvalidArgs(format!(
+                                "status socket {} is already in use",
+                                path.display()
+                            )));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            // A crashed listener leaves the inode behind; every
+                            // later signal would be dropped with ECONNREFUSED.
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(Error::Io(e)),
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(Error::Io(e)),
+                    }
+                }
             }
 
             let listener = UnixListener::bind(&path)?;
-            let mut perms = match std::fs::metadata(&path) {
-                Ok(metadata) => metadata.permissions(),
+            let (identity, mut perms) = match std::fs::metadata(&path) {
+                Ok(metadata) => ((metadata.dev(), metadata.ino()), metadata.permissions()),
                 Err(e) => {
                     let _ = std::fs::remove_file(&path);
                     return Err(Error::Io(e));
@@ -216,6 +250,7 @@ mod unix {
 
             Ok(Self {
                 path,
+                identity,
                 inner,
                 thread: Some(thread),
             })
@@ -271,9 +306,13 @@ mod unix {
             self.inner.unknown.load(Ordering::Relaxed)
         }
 
-        /// A fresh stream of signals. Senders are dropped when the listener drops.
+        /// A fresh stream of signals. Senders are dropped when the listener
+        /// drops.
+        ///
+        /// Queues are bounded: a subscriber that falls behind loses signals
+        /// rather than blocking the child's status sender.
         pub fn subscribe(&self) -> Receiver<Signal> {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE);
             self.inner.subs.lock().unwrap().push(tx);
             rx
         }
@@ -285,7 +324,14 @@ mod unix {
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
             }
-            let _ = std::fs::remove_file(&self.path);
+            // Only unlink the socket this listener bound: the path may have
+            // been replaced (e.g. after an external unlink and rebind).
+            let same_socket = std::fs::symlink_metadata(&self.path)
+                .map(|metadata| (metadata.dev(), metadata.ino()) == self.identity)
+                .unwrap_or(false);
+            if same_socket {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
 
@@ -345,7 +391,39 @@ mod unix {
             inner.unknown.fetch_add(1, Ordering::Relaxed);
         }
         let mut subs = inner.subs.lock().unwrap();
-        subs.retain(|tx| tx.send(signal.clone()).is_ok());
+        subs.retain(|tx| match tx.try_send(signal.clone()) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn inner() -> Arc<Inner> {
+            Arc::new(Inner {
+                state: Mutex::new(InstanceState::Starting),
+                changed: Condvar::new(),
+                subs: Mutex::new(Vec::new()),
+                unknown: AtomicU64::new(0),
+                stop: AtomicBool::new(false),
+            })
+        }
+
+        #[test]
+        fn full_subscriber_queues_do_not_block_dispatch() {
+            let inner = inner();
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.try_send(Signal::Start).unwrap();
+            inner.subs.lock().unwrap().push(tx);
+
+            dispatch(&inner, Signal::Stop);
+
+            assert_eq!(*inner.state.lock().unwrap(), InstanceState::Idle);
+            assert_eq!(inner.subs.lock().unwrap().len(), 1);
+            assert_eq!(rx.recv().unwrap(), Signal::Start);
+        }
     }
 }
 

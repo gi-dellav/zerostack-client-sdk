@@ -11,7 +11,7 @@ use zerostack_client_sdk::{
 };
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
-    let binary = support::stub(dir, "zerostack", body);
+    let binary = support::stub_with_version(dir, "zerostack", body);
     Command::new(&binary).print().message("go")
 }
 
@@ -186,8 +186,11 @@ fn session_name_is_forwarded_as_the_name_flag() {
     .unwrap();
     assert_eq!(instance.session_name(), Some("sdk-name"));
     let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
-    assert!(output.stdout.contains("arg=--name"), "{}", output.stdout);
-    assert!(output.stdout.contains("arg=sdk-name"), "{}", output.stdout);
+    assert!(
+        output.stdout.contains("arg=--name=sdk-name"),
+        "{}",
+        output.stdout
+    );
 }
 
 #[test]
@@ -197,7 +200,7 @@ fn session_name_reports_a_name_configured_on_the_command() {
     let instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
     assert_eq!(instance.session_name(), Some("from-command"));
 
-    let binary = support::stub(dir.path(), "zerostack-second", "exec sleep 5");
+    let binary = support::stub_with_version(dir.path(), "zerostack-second", "exec sleep 5");
     let command = Command::new(&binary)
         .print()
         .message("go")
@@ -208,6 +211,53 @@ fn session_name_reports_a_name_configured_on_the_command() {
     )
     .unwrap();
     assert_eq!(instance.session_name(), Some("from-options"));
+}
+
+#[test]
+fn relative_status_socket_paths_are_passed_absolutely() {
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("zerostack-sdk-relative-socket-")
+        .tempdir_in(&cwd)
+        .unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let relative = dir.path().strip_prefix(&cwd).unwrap().join("run.sock");
+    let absolute = dir.path().join("run.sock");
+    let binary = support::stub_with_version(
+        dir.path(),
+        "zerostack-relative-socket",
+        r#"for arg in "$@"; do echo "arg=$arg"; done"#,
+    );
+
+    // The path comes from SpawnOptions.
+    let command = Command::new(&binary).print().message("go").cwd(&work);
+    let mut instance =
+        Instance::spawn(&command, SpawnOptions::default().status_socket(&relative)).unwrap();
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert!(
+        output
+            .stdout
+            .contains(&format!("arg=--status-socket={}", absolute.display())),
+        "{}",
+        output.stdout
+    );
+
+    // ... or was already configured on the command.
+    let command = Command::new(&binary)
+        .print()
+        .message("go")
+        .cwd(&work)
+        .status_socket(&relative);
+    let mut instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
+    let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert!(
+        output
+            .stdout
+            .contains(&format!("arg=--status-socket={}", absolute.display())),
+        "{}",
+        output.stdout
+    );
 }
 
 #[test]
@@ -309,6 +359,81 @@ fn wait_for_state_follows_status_signals() {
     assert_eq!(state, InstanceState::Working);
 
     instance.terminate().unwrap();
+}
+
+#[test]
+fn process_group_kills_background_descendants() {
+    let dir = support::temp_dir();
+    let pidfile = dir.path().join("background.pid");
+    let body = format!("sleep 30 &\necho $! > '{}'\necho done", pidfile.display());
+    let command = cmd(dir.path(), &body);
+
+    let mut instance = Instance::spawn(
+        &command,
+        SpawnOptions {
+            output_drain_timeout: Duration::from_millis(500),
+            ..SpawnOptions::default()
+        },
+    )
+    .unwrap();
+    let (status, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
+    assert!(status.success, "{output:?}");
+    assert!(output.stdout.contains("done"), "{output:?}");
+
+    let background: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    for _ in 0..200 {
+        if !alive(background) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !alive(background),
+        "the child's process group must be killed when it exits"
+    );
+}
+
+#[test]
+fn old_zerostack_is_rejected_before_spawning() {
+    let dir = support::temp_dir();
+    let marker = dir.path().join("ran");
+    let body = format!("echo ran > '{}'", marker.display());
+    let help = support::help_text(&["--print"]);
+    let binary =
+        support::stub_with_help_version(dir.path(), "zerostack-old", &help, &body, "1.7.9");
+    let command = Command::new(&binary).print().message("go");
+
+    let err = Instance::spawn(&command, SpawnOptions::default()).unwrap_err();
+    assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+    assert!(err.to_string().contains("1.8.0"), "{err}");
+    assert!(
+        !marker.exists(),
+        "no process may start after preflight fails"
+    );
+}
+
+#[test]
+fn status_socket_feature_is_preflighted() {
+    let dir = support::temp_dir();
+    let help = support::help_text(&["--print"]);
+    let binary = support::stub_with_help_version(
+        dir.path(),
+        "zerostack-no-status",
+        &help,
+        "exit 0",
+        support::STUB_VERSION,
+    );
+    let command = Command::new(&binary).print().message("go");
+    let socket = dir.path().join("status.sock");
+
+    let err =
+        Instance::spawn(&command, SpawnOptions::default().status_socket(&socket)).unwrap_err();
+    assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+    assert!(!socket.exists(), "the bound socket must be cleaned up");
 }
 
 #[test]

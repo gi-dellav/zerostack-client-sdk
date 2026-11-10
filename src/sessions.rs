@@ -10,7 +10,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -453,9 +453,11 @@ impl SessionStore {
     /// Resolve the directory from a child [`Command`]'s environment.
     ///
     /// Mirroring the child's own lookup: the last `ZS_DATA_DIR` the child will
-    /// see, then `XDG_DATA_HOME`, then (on Unix) its `HOME`, then
+    /// see (an empty value means its working directory), then `XDG_DATA_HOME`
+    /// when absolute, then (on Unix) its `HOME`, then
     /// [`SessionStore::discover`]. `~` and `$HOME` in `ZS_DATA_DIR` are
-    /// expanded against the child's `HOME`.
+    /// expanded against the child's `HOME`, and any resulting relative path is
+    /// resolved against the child's working directory.
     pub fn for_command(command: &Command) -> Self {
         let explicit = |name: &str| child_env(command, name).map(OsStr::to_os_string);
         let inherited = |name: &str| {
@@ -466,29 +468,42 @@ impl SessionStore {
             }
         };
         let effective = |name: &str| explicit(name).or_else(|| inherited(name));
+        // Relative paths the child resolves against its working directory must
+        // be resolved the same way here.
+        let anchor = |path: PathBuf| -> PathBuf {
+            match (command.working_dir(), path.is_relative()) {
+                (Some(cwd), true) => cwd.join(path),
+                _ => path,
+            }
+        };
 
-        if let Some(value) = effective("ZS_DATA_DIR")
-            && !value.is_empty()
-        {
+        if let Some(value) = effective("ZS_DATA_DIR") {
             let home = effective("HOME")
                 .filter(|home| !home.is_empty())
                 .map(PathBuf::from)
                 .or_else(dirs::home_dir);
+            let data = expand_tilde_with_home(PathBuf::from(value), home);
             return Self {
-                dir: expand_tilde_with_home(PathBuf::from(value), home).join("sessions"),
+                dir: anchor(data).join("sessions"),
             };
         }
         if let Some(xdg) = effective("XDG_DATA_HOME")
             && !xdg.is_empty()
         {
-            return Self {
-                dir: PathBuf::from(xdg).join("zerostack/sessions"),
-            };
+            // `dirs` only honours an absolute XDG_DATA_HOME; a relative one is
+            // ignored and the HOME fallback below applies, exactly as it does
+            // for the child.
+            let xdg = PathBuf::from(xdg);
+            if xdg.is_absolute() {
+                return Self {
+                    dir: xdg.join("zerostack/sessions"),
+                };
+            }
         }
         #[cfg(unix)]
         if let Some(home) = effective("HOME").filter(|home| !home.is_empty()) {
             return Self {
-                dir: data_dir_from_home(PathBuf::from(home)).join("sessions"),
+                dir: anchor(data_dir_from_home(PathBuf::from(home))).join("sessions"),
             };
         }
         Self::discover()
@@ -511,9 +526,29 @@ impl SessionStore {
         &self.dir
     }
 
+    fn session_path(&self, id: &str) -> Result<PathBuf> {
+        let invalid = id.is_empty()
+            || id == "."
+            || id == ".."
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains('\0');
+        if invalid {
+            return Err(Error::InvalidArgs(format!("invalid session id {id:?}")));
+        }
+        let mut components = Path::new(id).components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+            return Err(Error::InvalidArgs(format!("invalid session id {id:?}")));
+        }
+        Ok(self.dir.join(format!("{id}.json")))
+    }
+
     /// Load one session by exact id.
+    ///
+    /// The id must be a single filename component; separators, `..`, and
+    /// absolute paths are rejected.
     pub fn load(&self, id: &str) -> Result<SessionRecord> {
-        let path = self.dir.join(format!("{id}.json"));
+        let path = self.session_path(id)?;
         let json = std::fs::read_to_string(&path)?;
         serde_json::from_str(&json).map_err(|e| {
             crate::Error::Protocol(format!("session {} is unreadable: {e}", path.display()))
@@ -582,11 +617,10 @@ impl SessionStore {
         }
     }
 
-    /// Session whose `name` matches exactly, ignoring case.
+    /// Every session whose `name` matches exactly, ignoring case, newest first.
     ///
-    /// Duplicate names are possible (nothing enforces uniqueness), so the most
-    /// recently updated match wins.
-    pub fn find_by_name(&self, name: &str) -> Result<Option<SessionRecord>> {
+    /// Duplicate names are possible (nothing enforces uniqueness).
+    pub fn find_all_by_name(&self, name: &str) -> Result<Vec<SessionRecord>> {
         let needle = name.to_lowercase();
         let mut matches: Vec<SessionRecord> = self
             .session_files()?
@@ -595,14 +629,42 @@ impl SessionStore {
             .filter(|session| session.name.to_lowercase() == needle)
             .collect();
         matches.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        Ok(matches.into_iter().next())
+        Ok(matches)
+    }
+
+    /// Session whose `name` matches exactly, ignoring case.
+    ///
+    /// Duplicate names are possible (nothing enforces uniqueness), so the most
+    /// recently updated match wins. For correlating a new run, use
+    /// [`SessionStore::wait_for_name_excluding`] so an older session with the
+    /// same name is not returned.
+    pub fn find_by_name(&self, name: &str) -> Result<Option<SessionRecord>> {
+        Ok(self.find_all_by_name(name)?.into_iter().next())
     }
 
     /// Wait up to `timeout` for a session with this exact name to appear.
     pub fn wait_for_name(&self, name: &str, timeout: Duration) -> Result<Option<SessionRecord>> {
+        self.wait_for_name_excluding(name, &[], timeout)
+    }
+
+    /// Wait up to `timeout` for a session with this exact name whose id is not
+    /// in `exclude`.
+    ///
+    /// This is how a run started with an already-used `--name` finds *its* new
+    /// session instead of returning an older one.
+    pub fn wait_for_name_excluding(
+        &self,
+        name: &str,
+        exclude: &[String],
+        timeout: Duration,
+    ) -> Result<Option<SessionRecord>> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(session) = self.find_by_name(name)? {
+            if let Some(session) = self
+                .find_all_by_name(name)?
+                .into_iter()
+                .find(|session| !exclude.iter().any(|id| id == &session.id))
+            {
                 return Ok(Some(session));
             }
             if Instant::now() >= deadline {
@@ -614,7 +676,8 @@ impl SessionStore {
 
     /// Wait up to `timeout` for a session with this exact id to appear.
     ///
-    /// A missing file is retried; an unreadable one is reported immediately.
+    /// A missing file is retried; an unreadable or invalid id is reported
+    /// immediately.
     pub fn wait_for_id(&self, id: &str, timeout: Duration) -> Result<Option<SessionRecord>> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -641,6 +704,19 @@ impl SessionStore {
         Ok(sessions)
     }
 
+    /// The id of the most recently modified session file, if it is readable.
+    ///
+    /// This mirrors zerostack's `--continue` lookup, which takes the newest
+    /// file and does not fall back to an older one when it cannot be parsed.
+    pub(crate) fn newest_session_id(&self) -> Result<Option<String>> {
+        let mut files = self.session_files()?;
+        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+        let Some((_, path)) = files.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(self.read_skipping_bad(&path).map(|session| session.id))
+    }
+
     fn session_files(&self) -> Result<Vec<(std::time::SystemTime, PathBuf)>> {
         if !self.dir.exists() {
             return Ok(Vec::new());
@@ -665,14 +741,14 @@ impl SessionStore {
         let json = match std::fs::read_to_string(path) {
             Ok(json) => json,
             Err(e) => {
-                eprintln!("warning: skipping {}: {e}", path.display());
+                log::warn!("skipping {}: {e}", path.display());
                 return None;
             }
         };
         match serde_json::from_str(&json) {
             Ok(record) => Some(record),
             Err(e) => {
-                eprintln!("warning: skipping {}: {e}", path.display());
+                log::warn!("skipping {}: {e}", path.display());
                 None
             }
         }
@@ -681,9 +757,9 @@ impl SessionStore {
 
 /// The data directory zerostack resolves, mirroring `session::storage::data_dir`.
 fn data_dir() -> PathBuf {
-    if let Some(raw) = std::env::var_os("ZS_DATA_DIR")
-        && !raw.is_empty()
-    {
+    // zerostack treats any `ZS_DATA_DIR`, including an empty one, as the data
+    // directory (an empty value means the current directory).
+    if let Some(raw) = std::env::var_os("ZS_DATA_DIR") {
         return expand_tilde(PathBuf::from(raw));
     }
     let base = dirs::data_dir().unwrap_or_else(|| {
@@ -741,6 +817,59 @@ fn expand_tilde_with_home(path: PathBuf, home: Option<PathBuf>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct DataDirEnv(Option<std::ffi::OsString>);
+
+    impl DataDirEnv {
+        fn set(value: &str) -> Self {
+            let previous = std::env::var_os("ZS_DATA_DIR");
+            unsafe { std::env::set_var("ZS_DATA_DIR", value) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for DataDirEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => unsafe { std::env::set_var("ZS_DATA_DIR", value) },
+                None => unsafe { std::env::remove_var("ZS_DATA_DIR") },
+            }
+        }
+    }
+
+    #[test]
+    fn empty_env_data_dir_is_the_current_directory() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = DataDirEnv::set("");
+        assert_eq!(SessionStore::discover().dir(), Path::new("sessions"));
+    }
+
+    #[test]
+    fn newest_session_id_is_the_newest_file_not_the_newest_readable() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let old = sessions.join("old.json");
+        let corrupt = sessions.join("new.json");
+        std::fs::write(&old, r#"{"id": "old", "name": "old"}"#).unwrap();
+        std::fs::write(&corrupt, "{ not json").unwrap();
+        for (path, seconds) in [(&old, 1_000), (&corrupt, 2_000)] {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_times(
+                std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)),
+            )
+            .unwrap();
+        }
+
+        let store = SessionStore::from_sessions_dir(&sessions);
+        assert_eq!(store.newest_session_id().unwrap(), None);
+        std::fs::remove_file(&corrupt).unwrap();
+        assert_eq!(store.newest_session_id().unwrap().as_deref(), Some("old"));
+    }
 
     #[test]
     fn unknown_fields_survive() {

@@ -10,14 +10,26 @@ files they leave behind.
 | --- | --- | --- |
 | Discovery | `Binary`, `Capabilities` | `ZS_BIN`/`PATH` lookup, `--help` probing, and `Command::check` preflight so feature-gated flags fail with a rebuild hint instead of an opaque clap error |
 | Command line | `Command`, `Mode`, `PermissionMode` | every CLI flag as a builder method, provider-env API-key auth, redacted renderings, invalid combinations rejected before a process starts |
-| Supervision | `Instance`, `InstanceId`, `SpawnOptions`, `Capture`, `Output`, `OutputEvent` | spawn, live stdout/stderr streaming, `SIGTERM`→`SIGKILL` shutdown, pipe/file capture, `--status-socket` state, exit signal and duration, no leaked children on drop |
+| Supervision | `Instance`, `InstanceId`, `SpawnOptions`, `Capture`, `Output`, `OutputEvent` | spawn, live stdout/stderr streaming, process-group `SIGTERM`→`SIGKILL` shutdown, pipe/file capture, `--status-socket` state, exit signal and duration, bounded output drains |
 | One-shot | `Run`, `RunOptions`, `PrintOutput`, `SessionOutput` | configurable timeouts/capture, response text, exit code, and an optional session record; `Run::shell` needs no provider; `Run::config` reads resolved config |
 | Conversations | `Conversation` | multi-turn `-p` runs resumed by session id, with the updated session and cost/token totals each turn |
-| Many | `Fleet`, `FleetOptions`, `InstanceSnapshot` | spawn N instances, merged status events, per-instance output and session lookup, `max_parallel`, `wait_all`, `kill_all` |
+| Many | `Fleet`, `FleetOptions`, `InstanceSnapshot` | spawn N instances, merged status events, per-instance output and session lookup, `max_parallel`, `wait_all`, `kill_all`, `remove`/`remove_finished` eviction |
 | Artifacts | `SessionStore`, `SessionRecord`, `ToolRecord` | read-only, forward-compatible parsing of `<data-dir>/sessions/*.json`, including typed tool calls/results and token/cost metadata |
 
 Run state (`start` / `stop` / `blocked:permission` / `state:working` / `git-conflict`) follows
 zerostack's documented status-signal protocol; see `docs/STATUS_SIGNALS.md` in the zerostack repo.
+
+## Compatibility
+
+This SDK requires **zerostack >= 1.8.0** (`MIN_ZEROSTACK_VERSION`); it is tested against 1.8.5.
+`Instance::spawn` probes the binary, rejects older versions, and preflights every feature-gated flag
+in the command with a rebuild hint. Probes are cached when the command was built with
+`Command::new`; `Command::from_program` re-probes on each spawn. `Command::check` performs the same
+preflight manually.
+
+| SDK | zerostack |
+| --- | --- |
+| 0.1.x | >= 1.8.0, tested with 1.8.5 |
 
 ## Example
 
@@ -44,9 +56,15 @@ println!("{session:?}");
 
 `Run::print_session` assigns a unique `--name` and returns the matching
 `SessionRecord`, so a run's response and its structured transcript, tokens and
-cost arrive together. `Fleet::session`/`wait_for_session` do the same for
-managed instances. `Conversation` uses those sessions to keep history across
-separate headless runs; each turn is still a separate process.
+cost arrive together. When a caller reuses a `--name`, the SDK waits for a
+session id that did not exist before the spawn, so an older session with the
+same name is never returned. A run that resumes (`--session`) or continues
+(`--continue`) an existing session is matched by that session's id instead and
+keeps its original name. `Fleet::session`/`wait_for_session` do the same for
+managed instances. `Conversation::new`/`with_name` return `Result` and reject
+commands carrying `--no-session`; `Conversation` uses those sessions to keep
+history across separate headless runs, and each turn is still a separate
+process.
 
 Live output is available through `SpawnOptions::output_observer` (from the first
 byte) or `Instance::subscribe_output` (from subscription onward). State changes
@@ -84,10 +102,19 @@ uses zerostack's documented provider environment variables, while
 * A running status listener must not stall: zerostack's sender blocks on `connect`/`write`.
   `StatusListener::bind` creates missing parent directories as 0700 and restricts the socket
   itself to the owner, but never chmods an existing directory (which could be shared `/tmp`).
+  It only replaces a stale socket; a regular file, symlink, or live socket is refused.
 * Session files are zerostack's internal format. The SDK parses them defensively, never writes
   them, and keeps unknown fields in `SessionRecord::extra`.
+* On Unix, an instance owns its process group: `terminate`/`kill` signal the whole group, and
+  reaping the direct child also kills surviving descendants. A descendant that daemonizes into a
+  new session/process group can escape; output reads are bounded by
+  `SpawnOptions::output_drain_timeout` and return partial output with `truncated = true`.
 * Parent processes cannot be trusted to clean up: killing the SDK with `SIGKILL` bypasses `Drop`.
-  Use `Fleet::kill_all` if you need a hard guarantee.
+  Use `Fleet::kill_all` if you need a hard guarantee, then `Fleet::remove_finished` to release
+  captured buffers in a long-lived fleet.
+* Command values are rendered as `--flag=value`, so values starting with `-` are passed verbatim.
+* Skipped/corrupt session files and other non-fatal warnings are emitted through the `log`
+  crate; install a logger to see them.
 
 ## Tests
 

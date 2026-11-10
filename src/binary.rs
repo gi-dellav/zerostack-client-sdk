@@ -4,12 +4,15 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::{Error, Result};
 
 /// Environment variable that overrides executable discovery.
 pub const ENV_BIN: &str = "ZS_BIN";
+
+/// Oldest `zerostack` release this SDK is built against.
+pub const MIN_ZEROSTACK_VERSION: &str = "1.8.0";
 
 /// What a `zerostack` build advertises in `--help`.
 ///
@@ -78,13 +81,34 @@ impl Capabilities {
             ),
         })
     }
+
+    /// Fail unless this build is at least [`MIN_ZEROSTACK_VERSION`].
+    pub fn ensure_min_version(&self) -> Result<()> {
+        let Some(found) = self.version.as_deref() else {
+            return Err(Error::Unsupported {
+                feature: "zerostack-version",
+                hint: format!(
+                    "could not determine the zerostack version; \
+                     this SDK requires zerostack >= {MIN_ZEROSTACK_VERSION}"
+                ),
+            });
+        };
+        if version_at_least(found, MIN_ZEROSTACK_VERSION) {
+            return Ok(());
+        }
+        Err(Error::Unsupported {
+            feature: "zerostack-version",
+            hint: format!("this SDK requires zerostack >= {MIN_ZEROSTACK_VERSION}, found {found}"),
+        })
+    }
 }
 
-/// A resolved `zerostack` executable, plus its cached `--help` probe.
-#[derive(Debug)]
+/// A resolved `zerostack` executable, plus cached `--help`/`--version` probes.
+#[derive(Debug, Clone)]
 pub struct Binary {
     path: PathBuf,
-    caps: OnceLock<Capabilities>,
+    caps: Arc<OnceLock<Capabilities>>,
+    version: Arc<OnceLock<String>>,
 }
 
 impl Binary {
@@ -92,7 +116,8 @@ impl Binary {
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            caps: OnceLock::new(),
+            caps: Arc::new(OnceLock::new()),
+            version: Arc::new(OnceLock::new()),
         }
     }
 
@@ -119,10 +144,18 @@ impl Binary {
     }
 
     /// `zerostack --version`, parsed down to the bare version string.
+    ///
+    /// The first successful probe is cached for the lifetime of this `Binary`
+    /// (including clones, which share the cache).
     pub fn version(&self) -> Result<String> {
+        if let Some(version) = self.version.get() {
+            return Ok(version.clone());
+        }
         let out = self.run_help_flag("--version")?;
-        parse_version(&out)
-            .ok_or_else(|| Error::Protocol(format!("unparsable `--version` output: {out:?}")))
+        let version = parse_version(&out)
+            .ok_or_else(|| Error::Protocol(format!("unparsable `--version` output: {out:?}")))?;
+        let _ = self.version.set(version.clone());
+        Ok(version)
     }
 
     /// Probe (and cache) `--help` / `--version`.
@@ -132,7 +165,7 @@ impl Binary {
         }
         let help = self.run_help_flag("--help")?;
         let mut caps = Capabilities::parse_help(&help);
-        caps.version = parse_version(&self.run_help_flag("--version").unwrap_or_default());
+        caps.version = self.version().ok();
         Ok(self.caps.get_or_init(|| caps))
     }
 
@@ -214,6 +247,29 @@ fn parse_version(out: &str) -> Option<String> {
     out.split_whitespace().last().map(|v| v.to_string())
 }
 
+fn parse_version_tuple(version: &str) -> Option<(u64, u64, u64)> {
+    let version = version.trim().trim_start_matches('v');
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn version_at_least(found: &str, minimum: &str) -> bool {
+    let Some(found) = parse_version_tuple(found) else {
+        return false;
+    };
+    let Some(minimum) = parse_version_tuple(minimum) else {
+        return false;
+    };
+    found >= minimum
+}
+
 fn tail(s: &str) -> String {
     const MAX: usize = 2000;
     let trimmed = s.trim_end();
@@ -289,5 +345,36 @@ Options:
         let caps = Capabilities::default();
         let err = caps.require("--acp", "acp").unwrap_err();
         assert!(err.to_string().contains("--features acp"), "{err}");
+    }
+
+    #[test]
+    fn versions_are_compared_numerically() {
+        assert!(version_at_least("1.8.0", "1.8.0"));
+        assert!(version_at_least("1.8.0+stub", "1.8.0"));
+        assert!(version_at_least("1.8.5", "1.8.0"));
+        assert!(version_at_least("1.10.0", "1.8.0"));
+        assert!(version_at_least("2.0.0", "1.8.0"));
+        assert!(!version_at_least("1.7.9", "1.8.0"));
+        assert!(!version_at_least("0.0.0-stub", "1.8.0"));
+        assert!(!version_at_least("garbage", "1.8.0"));
+    }
+
+    #[test]
+    fn minimum_version_is_enforced() {
+        let ok = Capabilities {
+            version: Some("1.8.0".into()),
+            ..Capabilities::default()
+        };
+        ok.ensure_min_version().unwrap();
+
+        let old = Capabilities {
+            version: Some("1.7.9".into()),
+            ..Capabilities::default()
+        };
+        let err = old.ensure_min_version().unwrap_err();
+        assert!(err.to_string().contains("1.8.0"), "{err}");
+
+        let unknown = Capabilities::default();
+        assert!(unknown.ensure_min_version().is_err());
     }
 }

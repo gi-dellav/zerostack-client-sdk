@@ -13,7 +13,7 @@ fn cmd(dir: &std::path::Path, body: &str) -> Command {
     // reading is a race the test must not create.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let binary = support::stub(dir, &format!("zerostack-{n}"), body);
+    let binary = support::stub_with_version(dir, &format!("zerostack-{n}"), body);
     // `--status-socket` arrives from the fleet; the stub ignores it.
     Command::new(&binary).print().message("go")
 }
@@ -156,13 +156,9 @@ fn fleet_can_be_dropped_with_live_children() {
 }
 
 const SESSION_STUB: &str = r#"name=""
-prev=""
 for arg in "$@"; do
-  case "$prev" in
-    --name) name="$arg"; prev=""; continue;;
-  esac
   case "$arg" in
-    --name) prev="$arg";;
+    --name=*) name="${arg#--name=}";;
     -*) ;;
   esac
 done
@@ -176,7 +172,7 @@ echo done"#;
 fn fleet_exposes_sessions_and_output_for_its_instances() {
     let dir = support::temp_dir();
     let data = dir.path().join("data");
-    let binary = support::stub(dir.path(), "zerostack-session", SESSION_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-session", SESSION_STUB);
     let command = Command::new(&binary).print().message("go").data_dir(&data);
 
     let mut fleet = Fleet::new(FleetOptions {
@@ -196,6 +192,87 @@ fn fleet_exposes_sessions_and_output_for_its_instances() {
 
     let output = fleet.output(&id).expect("tracked output");
     assert_eq!(output.stdout, "done\n");
+}
+
+#[test]
+fn finished_instances_can_be_evicted() {
+    let dir = support::temp_dir();
+    let mut fleet = Fleet::new(FleetOptions {
+        status_dir: None,
+        ..FleetOptions::default()
+    });
+    let mut ids = Vec::new();
+    for body in ["exit 0", "sleep 0.05\nexit 0", "exit 3"] {
+        ids.push(fleet.spawn(&cmd(dir.path(), body)).unwrap());
+    }
+    fleet.wait_all(Some(Duration::from_secs(10))).unwrap();
+
+    let finished = fleet.remove_finished().unwrap();
+    assert_eq!(finished.len(), ids.len());
+    assert_eq!(fleet.len(), 0);
+    for id in &ids {
+        assert!(fleet.output(id).is_none());
+        assert!(fleet.get(id).is_none());
+        assert!(fleet.session(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn remove_returns_a_live_instance() {
+    let dir = support::temp_dir();
+    let mut fleet = Fleet::new(FleetOptions {
+        status_dir: None,
+        ..FleetOptions::default()
+    });
+    let id = fleet.spawn(&cmd(dir.path(), "exec sleep 30")).unwrap();
+    let pid = fleet.get(&id).unwrap().pid();
+
+    let instance = fleet.remove(&id).expect("tracked instance");
+    assert!(fleet.get(&id).is_none());
+    assert!(fleet.is_empty());
+    drop(instance);
+
+    for _ in 0..200 {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("dropping the removed instance must kill the child");
+}
+
+#[test]
+fn fleet_overrides_a_status_socket_already_on_the_command() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(
+        dir.path(),
+        "zerostack-socket-count",
+        r#"n=0
+for arg in "$@"; do
+  case "$arg" in
+    --status-socket=*) n=$((n + 1));;
+  esac
+done
+if [ "$n" -ne 1 ]; then
+  echo "expected exactly one --status-socket, got $n" >&2
+  exit 9
+fi
+echo ok"#,
+    );
+    let command = Command::new(&binary)
+        .print()
+        .message("go")
+        .status_socket(dir.path().join("old.sock"));
+
+    let mut fleet = Fleet::new(FleetOptions {
+        status_dir: Some(dir.path().join("status")),
+        ..FleetOptions::default()
+    });
+    let id = fleet.spawn(&command).unwrap();
+    let snapshots = fleet.wait_all(Some(Duration::from_secs(10))).unwrap();
+    let snapshot = snapshots.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(snapshot.exit.unwrap().code, Some(0));
+    assert_eq!(fleet.output(&id).unwrap().stdout, "ok\n");
 }
 
 #[test]

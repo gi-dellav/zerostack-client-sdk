@@ -28,6 +28,9 @@
 //!
 //! Headless modes deny every permission prompt (`-p`/`--loop` have no one to
 //! ask), so pick a [`PermissionMode`] explicitly instead of relying on prompts.
+//!
+//! The SDK requires zerostack >= [`MIN_ZEROSTACK_VERSION`]. Spawning preflights
+//! validity, the minimum version, and every feature-gated flag in the command.
 
 mod error;
 
@@ -40,7 +43,7 @@ pub mod run;
 pub mod sessions;
 pub mod status;
 
-pub use binary::{Binary, Capabilities, ENV_BIN};
+pub use binary::{Binary, Capabilities, ENV_BIN, MIN_ZEROSTACK_VERSION};
 pub use command::{Command, Mode, PermissionMode, provider_api_key_env};
 pub use conversation::Conversation;
 pub use error::{Error, Result};

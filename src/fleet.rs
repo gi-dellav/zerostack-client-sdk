@@ -1,9 +1,13 @@
 //! Managing many instances at once.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
+
+/// Bound for the merged Fleet event queue; slow consumers lose events rather
+/// than growing memory without limit.
+const EVENT_QUEUE: usize = 1024;
 
 use crate::status::Signal;
 use crate::{
@@ -62,13 +66,18 @@ pub struct InstanceSnapshot {
 /// `--name` equal to its [`InstanceId`], so an instance, its socket and its
 /// session file all share one key.
 ///
-/// Dropping the fleet kills every child (best effort: a `SIGKILL`ed SDK
-/// process cannot run destructors).
+/// The merged event stream is bounded: a consumer that falls behind loses
+/// events rather than growing memory without limit. Completed instances are
+/// retained (with their captured output) until [`Fleet::remove`] or
+/// [`Fleet::remove_finished`] evicts them.
+///
+/// Dropping the fleet kills every child's process group (best effort: a
+/// `SIGKILL`ed SDK process cannot run destructors).
 #[derive(Debug)]
 pub struct Fleet {
     opts: FleetOptions,
     entries: Vec<Entry>,
-    events_tx: Sender<(InstanceId, Signal)>,
+    events_tx: SyncSender<(InstanceId, Signal)>,
     events_rx: Receiver<(InstanceId, Signal)>,
 }
 
@@ -86,7 +95,7 @@ struct Entry {
 impl Fleet {
     /// An empty fleet.
     pub fn new(opts: FleetOptions) -> Self {
-        let (events_tx, events_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::sync_channel(EVENT_QUEUE);
         Self {
             opts,
             entries: Vec::new(),
@@ -119,22 +128,31 @@ impl Fleet {
             opts = opts.status_socket(dir.join(format!("{id}.sock")));
         }
 
-        let instance = Instance::spawn(command, opts)?;
-        let forwarder = instance.status_listener().and_then(|listener| {
-            let rx = listener.subscribe();
-            let tx = self.events_tx.clone();
-            let id = instance.id().clone();
-            thread::Builder::new()
-                .name(format!("zerostack-fleet-forward:{id}"))
-                .spawn(move || {
-                    for signal in rx {
-                        if tx.send((id.clone(), signal)).is_err() {
-                            break;
+        let mut instance = Instance::spawn(command, opts)?;
+        let forwarder = match instance.status_listener() {
+            Some(listener) => {
+                let rx = listener.subscribe();
+                let tx = self.events_tx.clone();
+                let id = instance.id().clone();
+                match thread::Builder::new()
+                    .name(format!("zerostack-fleet-forward:{id}"))
+                    .spawn(move || {
+                        for signal in rx {
+                            match tx.try_send((id.clone(), signal)) {
+                                Ok(()) | Err(TrySendError::Full(_)) => {}
+                                Err(TrySendError::Disconnected(_)) => break,
+                            }
                         }
+                    }) {
+                    Ok(handle) => Some(handle),
+                    Err(e) => {
+                        let _ = instance.terminate();
+                        return Err(Error::Io(e));
                     }
-                })
-                .ok()
-        });
+                }
+            }
+            None => None,
+        };
 
         self.entries.push(Entry {
             instance,
@@ -145,6 +163,10 @@ impl Fleet {
     }
 
     /// Merged status signal stream, tagged with the instance it came from.
+    ///
+    /// Bounded: if this receiver falls behind, incoming events are dropped
+    /// rather than stalling status handling. Instance state remains
+    /// authoritative.
     pub fn events(&self) -> &Receiver<(InstanceId, Signal)> {
         &self.events_rx
     }
@@ -179,9 +201,9 @@ impl Fleet {
 
     /// Collected output for a tracked instance.
     ///
-    /// For piped capture this blocks until the child exits; prefer
-    /// [`Instance::subscribe_output`] or [`Fleet::next_event`] for live
-    /// progress.
+    /// Waits at most the instance's output drain timeout for the reader threads
+    /// to finish. Prefer [`Instance::subscribe_output`] or
+    /// [`Fleet::next_event`] for live progress.
     pub fn output(&mut self, id: &InstanceId) -> Option<Output> {
         self.entries
             .iter_mut()
@@ -213,6 +235,40 @@ impl Fleet {
     /// Whether the fleet tracks nothing.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Remove and return one tracked instance.
+    ///
+    /// It is removed from the fleet's session lookup immediately. If it is
+    /// still running, the returned handle owns it and its `Drop` kills it.
+    /// Collect any wanted output or session before calling this.
+    pub fn remove(&mut self, id: &InstanceId) -> Option<Instance> {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.instance.id() == id)?;
+        Some(self.entries.remove(position).instance)
+    }
+
+    /// Drop every exited instance and return its final snapshot.
+    ///
+    /// Captured output and session lookup for removed instances are dropped
+    /// with them; collect those first with [`Fleet::output`],
+    /// [`Fleet::session`], or [`Fleet::wait_for_session`]. This is what bounds
+    /// memory in a long-lived fleet.
+    pub fn remove_finished(&mut self) -> Result<Vec<InstanceSnapshot>> {
+        let mut finished = Vec::new();
+        let mut index = 0;
+        while index < self.entries.len() {
+            self.entries[index].instance.poll()?;
+            if self.entries[index].instance.state() == InstanceState::Exited {
+                let entry = self.entries.remove(index);
+                finished.push(snapshot(&entry.instance));
+            } else {
+                index += 1;
+            }
+        }
+        Ok(finished)
     }
 
     /// Snapshot of every tracked instance, with states refreshed.

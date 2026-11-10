@@ -9,14 +9,10 @@ use zerostack_client_sdk::{Command, Conversation, PermissionMode, RunOptions};
 const CONVERSATION_STUB: &str = r#"name=""
 session=""
 prompt=""
-prev=""
 for arg in "$@"; do
-  case "$prev" in
-    --name) name="$arg"; prev=""; continue;;
-    --session) session="$arg"; prev=""; continue;;
-  esac
   case "$arg" in
-    --name|--session) prev="$arg";;
+    --name=*) name="${arg#--name=}";;
+    --session=*) session="${arg#--session=}";;
     -*) ;;
     *) prompt="$arg";;
   esac
@@ -29,7 +25,7 @@ SESSION_EOF
 echo "session=${session:-none} name=$name prompt=$prompt""#;
 
 fn command(dir: &std::path::Path) -> Command {
-    let binary = support::stub(dir, "zerostack-conversation", CONVERSATION_STUB);
+    let binary = support::stub_with_version(dir, "zerostack-conversation", CONVERSATION_STUB);
     Command::new(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
@@ -39,7 +35,7 @@ fn command(dir: &std::path::Path) -> Command {
 fn first_turn_names_the_session_and_later_turns_resume_it() {
     let dir = support::temp_dir();
     let cmd = command(dir.path());
-    let mut conversation = Conversation::with_name(&cmd, "conv-test");
+    let mut conversation = Conversation::with_name(&cmd, "conv-test").unwrap();
 
     let first = conversation.send("one").unwrap();
     assert_eq!(conversation.session_id(), Some("sess-1"));
@@ -67,7 +63,7 @@ fn first_turn_names_the_session_and_later_turns_resume_it() {
 fn resume_finds_an_existing_session_by_name_or_id() {
     let dir = support::temp_dir();
     let cmd = command(dir.path());
-    let mut conversation = Conversation::with_name(&cmd, "resume-me");
+    let mut conversation = Conversation::with_name(&cmd, "resume-me").unwrap();
     conversation.send("first").unwrap();
 
     let mut resumed = Conversation::resume(&cmd, "resume-me").unwrap();
@@ -95,15 +91,28 @@ fn resuming_an_unknown_session_is_an_error() {
     );
 }
 
+#[test]
+fn conversations_reject_ephemeral_commands() {
+    let dir = support::temp_dir();
+    let cmd = command(dir.path()).no_session();
+
+    for err in [
+        Conversation::new(&cmd).unwrap_err(),
+        Conversation::with_name(&cmd, "x").unwrap_err(),
+        Conversation::resume(&cmd, "missing").unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+            "{err}"
+        );
+    }
+}
+
 const RESUME_STUB: &str = r#"session=""
 prompt=""
-prev=""
 for arg in "$@"; do
-  case "$prev" in
-    --session) session="$arg"; prev=""; continue;;
-  esac
   case "$arg" in
-    --session|--name) prev="$arg";;
+    --session=*) session="${arg#--session=}";;
     -*) ;;
     *) prompt="$arg";;
   esac
@@ -124,7 +133,7 @@ fn resuming_an_unnamed_session_correlates_by_id() {
         data.join("sessions/unnamed-1.json"),
         r#"{"id":"unnamed-1","name":"","messages":[{"role":"user","content":"old"}]}"#,
     );
-    let binary = support::stub(dir.path(), "zerostack-resume-unnamed", RESUME_STUB);
+    let binary = support::stub_with_version(dir.path(), "zerostack-resume-unnamed", RESUME_STUB);
     let cmd = Command::new(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(&data);

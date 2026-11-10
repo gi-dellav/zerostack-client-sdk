@@ -29,7 +29,7 @@ pub struct PrintOutput {
     pub stderr: String,
     /// Process exit code.
     pub code: Option<i32>,
-    /// At least one stream was cut off at the capture cap.
+    /// At least one stream hit the capture cap or the output drain timed out.
     pub truncated: bool,
 }
 
@@ -93,6 +93,12 @@ impl RunOptions {
     /// Set the per-stream capture cap.
     pub fn max_output_bytes(mut self, bytes: usize) -> Self {
         self.spawn.max_output_bytes = bytes;
+        self
+    }
+
+    /// Set how long output readers may wait for EOF after exit.
+    pub fn output_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.spawn.output_drain_timeout = timeout;
         self
     }
 
@@ -170,7 +176,11 @@ impl Run {
     ///
     /// The run is automatically named (`run-<id>`) unless
     /// [`RunOptions::session_name`] is set, so the session file can be found
-    /// reliably even when several runs happen concurrently.
+    /// reliably even when several runs happen concurrently. Reusing an
+    /// existing name is safe: the wait ignores session ids that predate the
+    /// spawn and returns only the new record. A command that resumes
+    /// (`--session`) or continues (`--continue`) an existing session is
+    /// correlated by that session's id instead, and keeps its original name.
     pub fn print_session(command: &Command, prompt: &str) -> Result<SessionOutput> {
         Self::print_session_with_options(command, prompt, &RunOptions::default())
     }
@@ -235,26 +245,66 @@ impl Run {
         let command = command.clone().print().message(prompt);
         let mut spawn = options.spawn.clone();
 
-        let session_name = if want_session {
-            Some(
-                spawn
-                    .session_name
-                    .clone()
-                    .filter(|name| !name.is_empty())
-                    .or_else(|| {
-                        command
-                            .name_value()
-                            .filter(|name| !name.is_empty())
-                            .map(|name| name.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| format!("run-{}", spawn.id.clone().unwrap_or_default())),
-            )
+        let store = SessionStore::for_command(&command);
+        let session_enabled = want_session && !command.has_flag("--no-session");
+        let resuming = command.has_flag("--session");
+        let continuing = !resuming && command.has_flag("--continue");
+
+        // Resolve the session the child will resume *before* it starts, so the
+        // new run can be matched by id even when it is unnamed (zerostack keeps
+        // the original name when resuming).
+        let resume_id = if !session_enabled {
+            None
+        } else if resuming {
+            command
+                .session_value()
+                .and_then(|prefix| prefix.to_str())
+                .and_then(|prefix| store.resolve(prefix).ok().flatten())
+                .map(|session| session.id)
+        } else if continuing {
+            store.newest_session_id().ok().flatten()
         } else {
-            spawn.session_name.clone().filter(|name| !name.is_empty())
+            None
         };
-        if let Some(name) = &session_name {
-            spawn.session_name = Some(name.clone());
-        }
+        // `--continue` with no session to continue is an ordinary new run.
+        let resumes_existing = session_enabled && (resuming || (continuing && resume_id.is_some()));
+
+        let explicit_name = spawn
+            .session_name
+            .clone()
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                command
+                    .name_value()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+        let session_name = if want_session {
+            if resumes_existing {
+                // A resumed session keeps its own name; an auto-generated one
+                // would be ignored by zerostack and could clobber it in tests
+                // or wrappers that do honour `--name`.
+                explicit_name
+            } else {
+                Some(
+                    explicit_name
+                        .unwrap_or_else(|| format!("run-{}", spawn.id.clone().unwrap_or_default())),
+                )
+            }
+        } else {
+            explicit_name
+        };
+        spawn.session_name = session_name.clone();
+
+        // A reused --name must not return a session left by an earlier run.
+        let known_ids: Vec<String> = match (&session_name, session_enabled, resumes_existing) {
+            (Some(name), true, false) => store
+                .find_all_by_name(name)?
+                .into_iter()
+                .map(|session| session.id)
+                .collect(),
+            _ => Vec::new(),
+        };
 
         let mut instance = Instance::spawn(&command, spawn)?;
         let (status, output) = instance.wait_output(Some(options.timeout))?;
@@ -265,11 +315,24 @@ impl Run {
             });
         }
 
-        let session = match &session_name {
-            Some(name) if want_session && !command.has_flag("--no-session") => {
-                SessionStore::for_command(&command).wait_for_name(name, options.session_timeout)?
+        let session = if !session_enabled {
+            None
+        } else if let Some(id) = &resume_id {
+            store.wait_for_id(id, options.session_timeout)?
+        } else if let Some(name) = &session_name {
+            store.wait_for_name_excluding(name, &known_ids, options.session_timeout)?
+        } else {
+            None
+        };
+        // For a resumed run the correlation key is the session id, not the
+        // (possibly absent) `--name`; report the record's own name.
+        let session_name = if resumes_existing {
+            match &session {
+                Some(session) if !session.name.is_empty() => Some(session.name.clone()),
+                _ => session_name,
             }
-            _ => None,
+        } else {
+            session_name
         };
         Ok((
             PrintOutput::from_parts(status, output),
