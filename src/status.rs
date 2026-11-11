@@ -82,7 +82,7 @@ pub enum InstanceState {
     Working,
     /// Waiting for a human permission decision.
     WaitingPermission,
-    /// The process is gone (set by [`crate::Instance`], never by a signal).
+    /// The process is gone (set by [`crate::instance::Instance`], never by a signal).
     Exited,
 }
 
@@ -221,7 +221,7 @@ mod unix {
         /// Wait until the state becomes `target`, or `timeout` elapses.
         ///
         /// A listener only ever reports signal-driven states; `Exited` is set
-        /// by [`crate::Instance`] and must be awaited through that type.
+        /// by [`crate::instance::Instance`] and must be awaited through that type.
         pub fn wait_for_state(
             &self,
             target: InstanceState,

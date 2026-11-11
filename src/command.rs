@@ -963,12 +963,12 @@ impl Command {
 
     /// Emit run-state signals on a Unix socket (`--status-socket <PATH>`).
     ///
-    /// External observers, including [`Instance`](crate::Instance), read JSON
+    /// External observers, including [`Instance`](crate::instance::Instance), read JSON
     /// state changes from the socket. Requires the `status-signals` Cargo
     /// feature.
     ///
     /// Single-valued: a later call replaces the earlier path, so a listener
-    /// configured through [`SpawnOptions`](crate::SpawnOptions) overrides one
+    /// configured through [`SpawnOptions`](crate::instance::SpawnOptions) overrides one
     /// already set on the command instead of passing the flag twice.
     pub fn status_socket(mut self, path: impl AsRef<OsStr>) -> Self {
         let value = path.as_ref().to_os_string();

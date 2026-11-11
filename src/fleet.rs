@@ -27,7 +27,7 @@ pub struct FleetOptions {
     ///
     /// The default uses a short temp directory because Unix socket paths are
     /// limited to roughly 100 bytes. A long custom directory is rejected by
-    /// [`crate::StatusListener::bind`] with [`crate::Error::InvalidArgs`].
+    /// [`crate::status::StatusListener::bind`] with [`crate::Error::InvalidArgs`].
     pub status_dir: Option<PathBuf>,
     /// Upper bound on concurrently live instances; [`Fleet::spawn`] blocks
     /// while the fleet is full. `usize::MAX` means unlimited.

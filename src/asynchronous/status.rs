@@ -28,7 +28,7 @@ mod unix {
     ///
     /// Bind it, pass [`AsyncStatusListener::path`] to
     /// [`crate::Command::status_socket`], then spawn an
-    /// [`crate::AsyncInstance`]. [`AsyncStatusListener::state`] is the latest
+    /// [`crate::asynchronous::AsyncInstance`]. [`AsyncStatusListener::state`] is the latest
     /// run state; [`AsyncStatusListener::subscribe`] streams signals.
     ///
     /// Dropping the listener unlinks the socket and aborts the accept task.
@@ -105,7 +105,7 @@ mod unix {
         /// Wait until the state becomes `target`, or `timeout` elapses.
         ///
         /// A listener only ever reports signal-driven states; `Exited` is set
-        /// by [`crate::AsyncInstance`] and must be awaited through that type.
+        /// by [`crate::asynchronous::AsyncInstance`] and must be awaited through that type.
         pub async fn wait_for_state(
             &self,
             target: InstanceState,

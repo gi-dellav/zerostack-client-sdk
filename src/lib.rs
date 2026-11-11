@@ -2,16 +2,17 @@
 //!
 //! Three layers, each usable on its own:
 //!
-//! * [`Binary`] + [`Command`] — find the executable, probe its [`Capabilities`],
+//! * [`Binary`] + [`Command`] — find the executable, probe its
+//!   [`Capabilities`](crate::binary::Capabilities),
 //!   build a typed command line, and preflight feature-gated flags.
-//! * [`Instance`] — spawn, observe run state through `--status-socket`, stream
+//! * [`Instance`](crate::instance::Instance) — spawn, observe run state through `--status-socket`, stream
 //!   live output, capture output, stop cleanly. [`Run`] wraps the common
 //!   one-shot `-p` case, [`Fleet`] manages many instances at once, and
 //!   [`Conversation`] keeps a multi-turn session across runs.
 //! * [`Agent`] — a named, checkpointed wrapper around a command. It records
 //!   per-attempt JSON checkpoints, exposes per-turn usage, resumes sessions,
 //!   and drives save→run→check retry loops through [`Loop`].
-//! * [`SessionStore`] — read the session files those runs leave on disk,
+//! * [`SessionStore`](crate::sessions::SessionStore) — read the session files those runs leave on disk,
 //!   including typed tool calls/results and token/cost totals.
 //!
 //! The SDK never drives the interactive TUI (it needs a terminal) and never
@@ -32,7 +33,7 @@
 //! Headless modes deny every permission prompt (`-p`/`--loop` have no one to
 //! ask), so pick a [`PermissionMode`] explicitly instead of relying on prompts.
 //!
-//! The SDK requires zerostack >= [`MIN_ZEROSTACK_VERSION`]. Spawning preflights
+//! The SDK requires zerostack >= [`MIN_ZEROSTACK_VERSION`](crate::binary::MIN_ZEROSTACK_VERSION). Spawning preflights
 //! validity, the minimum version, and every feature-gated flag in the command.
 //!
 //! Enable the optional `async` feature for a native-Tokio API: `AsyncInstance`,
