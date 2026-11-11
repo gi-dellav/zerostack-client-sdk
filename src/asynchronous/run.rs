@@ -13,6 +13,7 @@ use crate::{
 ///
 /// Helpers work on a clone of `command`: the caller's builder is left
 /// untouched.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct AsyncRun;
 
 impl AsyncRun {

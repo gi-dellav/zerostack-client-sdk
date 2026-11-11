@@ -7,7 +7,7 @@ use crate::sessions::{parse_session, parse_session_lossy};
 use crate::{Command, Error, Result, SessionRecord, SessionStore};
 
 /// Async handle on a zerostack `sessions` directory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AsyncSessionStore {
     store: SessionStore,
 }

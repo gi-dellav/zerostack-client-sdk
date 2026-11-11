@@ -19,7 +19,7 @@ pub const MIN_ZEROSTACK_VERSION: &str = "1.8.0";
 /// Feature-gated flags are simply absent from `--help` when the build lacks
 /// them, so flag presence is the probe. Entries are the long flags verbatim,
 /// e.g. `--status-socket`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Capabilities {
     /// Version string as printed by `--version` (`1.8.5`), when readable.
     pub version: Option<String>,
@@ -104,10 +104,12 @@ impl Capabilities {
 }
 
 /// A resolved `zerostack` executable, plus cached `--help`/`--version` probes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Binary {
     path: PathBuf,
+    #[serde(skip)]
     caps: Arc<OnceLock<Capabilities>>,
+    #[serde(skip)]
     version: Arc<OnceLock<String>>,
 }
 
@@ -407,6 +409,16 @@ Options:
         assert!(!version_at_least("1.7.9", "1.8.0"));
         assert!(!version_at_least("0.0.0-stub", "1.8.0"));
         assert!(!version_at_least("garbage", "1.8.0"));
+    }
+
+    #[test]
+    fn serde_roundtrips_binary_without_caches() {
+        let binary = Binary::at("/usr/bin/zerostack");
+        let json = serde_json::to_string(&binary).unwrap();
+        let back: Binary = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.path(), binary.path());
+        assert!(back.caps.get().is_none());
+        assert!(back.version.get().is_none());
     }
 
     #[test]

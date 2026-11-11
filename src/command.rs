@@ -16,7 +16,10 @@ use crate::{Binary, Capabilities, Error, Result};
 ///
 /// The interactive TUI is modelled but rejected at [`Command::validate`] time:
 /// it needs a terminal, which the SDK does not provide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Terminal UI. Only usable when the SDK process itself has a TTY.
     #[default]
@@ -41,7 +44,8 @@ impl Mode {
 }
 
 /// Permission mode flags, mirroring `src/startup.rs::resolve_mode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     /// `-R/--restrictive`: ask for every operation.
     Restrictive,
@@ -70,23 +74,49 @@ impl PermissionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ArgKind {
     Flag,
     Value,
     Positional,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct Arg {
     text: OsString,
     secret: bool,
     kind: ArgKind,
     /// Long flag this argument is the value of, when built by [`Command::value`].
+    #[serde(default)]
     name: Option<OsString>,
 }
 
+impl serde::Serialize for Arg {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("Arg", 4)?;
+        let text: &OsStr = if self.secret {
+            OsStr::new("***")
+        } else {
+            self.text.as_os_str()
+        };
+        state.serialize_field("text", text)?;
+        state.serialize_field("secret", &self.secret)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("name", &self.name)?;
+        state.end()
+    }
+}
+
 /// A `zerostack` command line: program, arguments, environment and stdio policy.
+///
+/// Serialization redacts secret argument values (`***`) and omits the child
+/// environment, so a serialized command never carries credentials. A
+/// deserialized command therefore starts with an empty environment.
 ///
 /// Builders consume and return `Self`, so they chain:
 ///
@@ -103,12 +133,14 @@ struct Arg {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Command {
     program: PathBuf,
+    #[serde(skip)]
     binary: Option<Binary>,
     args: Vec<Arg>,
     cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing)]
     envs: Vec<(OsString, OsString)>,
     env_clear: bool,
     inherit_stdin: bool,
@@ -1288,6 +1320,41 @@ mod tests {
                 OsString::from("hello"),
             ]
         );
+    }
+
+    #[test]
+    fn serde_uses_stable_names() {
+        assert_eq!(
+            serde_json::to_string(&Mode::PrintConfig).unwrap(),
+            "\"print_config\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PermissionMode::DangerouslySkipPermissions).unwrap(),
+            "\"dangerously_skip_permissions\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Mode>("\"loop\"").unwrap(),
+            Mode::Loop
+        );
+    }
+
+    #[test]
+    fn command_serde_redacts_secrets_and_omits_envs() {
+        let c = cmd()
+            .print()
+            .api_key("sk-or-v1-DEADBEEF")
+            .model("m")
+            .env("SECRET_ENV", "secret-value");
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("DEADBEEF"), "{json}");
+        assert!(!json.contains("SECRET_ENV"), "{json}");
+        assert!(!json.contains("secret-value"), "{json}");
+
+        let back: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mode_flag(), Mode::Print);
+        assert_eq!(back.redacted_argv(), c.redacted_argv());
+        assert!(back.extra_env().is_empty());
+        assert!(!back.clears_env());
     }
 
     #[test]

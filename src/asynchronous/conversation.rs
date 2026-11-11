@@ -4,13 +4,15 @@ use super::{AsyncRun, AsyncSessionStore};
 use crate::{Command, Error, InstanceId, Result, RunOptions, SessionOutput, SessionRecord};
 
 /// A stateful async conversation backed by zerostack sessions.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct AsyncConversation {
     command: Command,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
     store: AsyncSessionStore,
     options: RunOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<SessionRecord>,
 }
 
@@ -130,5 +132,22 @@ impl AsyncConversation {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Mode;
+
+    #[test]
+    fn async_conversation_serde_roundtrips() {
+        let command = Command::from_program("/usr/bin/zerostack").mode(Mode::Print);
+        let conversation = AsyncConversation::with_name(&command, "conv-test").unwrap();
+        let json = serde_json::to_string(&conversation).unwrap();
+        let back: AsyncConversation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.name(), "conv-test");
+        assert!(back.session_id().is_none());
+        assert!(back.last_session().is_none());
     }
 }

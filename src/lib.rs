@@ -35,6 +35,9 @@
 //! Enable the optional `async` feature for a native-Tokio API: `AsyncInstance`,
 //! `AsyncStatusListener`, `AsyncRun`, `AsyncFleet`, `AsyncConversation`, and
 //! `AsyncSessionStore`.
+//!
+//! The SDK's data types derive `Serialize`/`Deserialize`; session files are
+//! read with serde throughout.
 
 mod error;
 

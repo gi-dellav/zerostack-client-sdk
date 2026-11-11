@@ -8,7 +8,8 @@
 use std::fmt;
 
 /// One status line emitted by zerostack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Signal {
     /// A turn began.
     Start,
@@ -68,7 +69,8 @@ impl fmt::Display for Signal {
 }
 
 /// What an instance is doing, as far as its status signals say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum InstanceState {
     /// Spawned, no signal yet.
     Starting,
@@ -470,6 +472,24 @@ mod tests {
             Signal::State("idle".into()),
         ] {
             assert_eq!(Signal::parse(&s.as_wire()), s);
+        }
+    }
+
+    #[test]
+    fn serde_roundtrips_signals_and_states() {
+        assert_eq!(
+            serde_json::to_string(&InstanceState::WaitingPermission).unwrap(),
+            "\"waiting-permission\""
+        );
+        for signal in [
+            Signal::Start,
+            Signal::Stop,
+            Signal::Blocked("chain".into()),
+            Signal::State("idle".into()),
+            Signal::Unknown("nonsense".into()),
+        ] {
+            let json = serde_json::to_string(&signal).unwrap();
+            assert_eq!(serde_json::from_str::<Signal>(&json).unwrap(), signal);
         }
     }
 

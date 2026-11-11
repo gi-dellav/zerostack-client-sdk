@@ -15,7 +15,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a finished `-p` run produced.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PrintOutput {
     /// The response text: stdout with trailing whitespace trimmed.
     ///
@@ -49,7 +49,7 @@ impl PrintOutput {
 ///
 /// The default keeps the historical `Run::print` behaviour: a 300-second
 /// budget, a 16 MiB capture cap, and no session name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunOptions {
     /// Wall-clock budget for the child.
     pub timeout: Duration,
@@ -128,7 +128,7 @@ impl RunOptions {
 }
 
 /// A completed run plus the session file it produced, when one exists.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionOutput {
     /// The normal one-shot result.
     pub output: PrintOutput,
@@ -142,6 +142,7 @@ pub struct SessionOutput {
 ///
 /// Helpers work on a clone of `command`: the caller's builder is left
 /// untouched.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Run;
 
 impl Run {

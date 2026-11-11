@@ -20,7 +20,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 ///
 /// Not a zerostack session id: it is assigned before the process starts and is
 /// also a safe filename component.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct InstanceId(String);
 
 impl InstanceId {
@@ -63,7 +66,8 @@ impl From<InstanceId> for String {
 }
 
 /// Which stream an [`OutputEvent`] came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stream {
     /// The child's stdout.
     Stdout,
@@ -81,7 +85,7 @@ impl fmt::Display for Stream {
 }
 
 /// One live output chunk, before the capture buffer's byte cap is applied.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct OutputEvent {
     /// Stream the chunk came from.
     pub stream: Stream,
@@ -158,7 +162,8 @@ impl OutputBus {
 }
 
 /// Where the child's stdout/stderr go.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Capture {
     /// Drained by reader threads into memory, capped at
     /// [`SpawnOptions::max_output_bytes`]. Default.
@@ -172,7 +177,7 @@ pub enum Capture {
 }
 
 /// Per-instance spawn settings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SpawnOptions {
     /// Output capture strategy.
     pub capture: Capture,
@@ -196,6 +201,7 @@ pub struct SpawnOptions {
     ///
     /// Live events are not produced for `Capture::Files`: the child writes
     /// directly to the capture files, so there is no reader thread to observe.
+    #[serde(skip)]
     pub output_observer: Option<OutputObserver>,
 }
 
@@ -258,7 +264,9 @@ impl SpawnOptions {
 }
 
 /// How a process ended.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ExitStatus {
     /// Exit code, or `None` when it was killed by a signal.
     pub code: Option<i32>,
@@ -286,7 +294,7 @@ impl ExitStatus {
 }
 
 /// Captured stdout/stderr of a finished (or still running) instance.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Output {
     /// Collected stdout.
     pub stdout: String,
@@ -940,6 +948,27 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-')
         );
+    }
+
+    #[test]
+    fn serde_roundtrips_ids_and_spawn_options() {
+        let id = InstanceId::new();
+        assert_eq!(serde_json::to_string(&id).unwrap(), format!("\"{id}\""));
+        assert_eq!(
+            serde_json::from_str::<InstanceId>("\"zs-1\"")
+                .unwrap()
+                .as_str(),
+            "zs-1"
+        );
+
+        let opts = SpawnOptions::default()
+            .session_name("s")
+            .files_in("/tmp/out");
+        let json = serde_json::to_string(&opts).unwrap();
+        let back: SpawnOptions = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.capture, opts.capture);
+        assert_eq!(back.session_name, opts.session_name);
+        assert!(back.output_observer.is_none());
     }
 
     #[test]

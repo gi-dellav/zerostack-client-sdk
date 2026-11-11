@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Fleet-wide defaults.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FleetOptions {
     /// Output capture for every instance.
     pub capture: Capture,
@@ -44,7 +44,7 @@ impl Default for FleetOptions {
 }
 
 /// A point-in-time view of one managed instance.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstanceSnapshot {
     /// SDK-side id.
     pub id: InstanceId,

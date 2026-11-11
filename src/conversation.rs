@@ -19,13 +19,15 @@ use crate::{
 /// is no history to resume, so [`Conversation::new`], [`Conversation::with_name`],
 /// and [`Conversation::resume`] reject such commands with
 /// [`crate::Error::InvalidArgs`].
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Conversation {
     command: Command,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
     store: SessionStore,
     options: RunOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<SessionRecord>,
 }
 
@@ -155,5 +157,22 @@ impl Conversation {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Mode;
+
+    #[test]
+    fn conversation_serde_roundtrips() {
+        let command = Command::from_program("/usr/bin/zerostack").mode(Mode::Print);
+        let conversation = Conversation::with_name(&command, "conv-test").unwrap();
+        let json = serde_json::to_string(&conversation).unwrap();
+        let back: Conversation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.name(), "conv-test");
+        assert!(back.session_id().is_none());
+        assert!(back.last_session().is_none());
     }
 }

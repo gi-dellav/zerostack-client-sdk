@@ -437,7 +437,7 @@ pub struct PromptRef {
 }
 
 /// Read-only handle on a zerostack `sessions` directory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SessionStore {
     dir: PathBuf,
 }
@@ -844,6 +844,14 @@ mod tests {
                 None => unsafe { std::env::remove_var("ZS_DATA_DIR") },
             }
         }
+    }
+
+    #[test]
+    fn store_serde_roundtrips() {
+        let store = SessionStore::from_sessions_dir("/tmp/sessions");
+        let json = serde_json::to_string(&store).unwrap();
+        let back: SessionStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, store);
     }
 
     #[test]
