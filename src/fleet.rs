@@ -10,11 +10,11 @@ use std::time::{Duration, Instant, SystemTime};
 const EVENT_QUEUE: usize = 1024;
 
 use crate::agent::{Agent, AgentExecution, AgentOutput, exit_error};
-use crate::status::Signal;
-use crate::{
-    Capture, Command, Error, ExitStatus, Instance, InstanceId, InstanceState, Output, PrintOutput,
-    Result, SessionOutput, SessionRecord, SessionStore, SpawnOptions,
-};
+use crate::instance::{Capture, ExitStatus, Instance, InstanceId, Output, SpawnOptions};
+use crate::run::PrintOutput;
+use crate::sessions::{SessionRecord, SessionStore};
+use crate::status::{InstanceState, Signal};
+use crate::{Command, Error, Result, SessionOutput};
 
 /// Fleet-wide defaults.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -202,7 +202,7 @@ impl Fleet {
         let (attempt, parent_id) = agent.next_checkpoint_position()?;
         let running_checkpoint_id = if agent.checkpoints_enabled() {
             let checkpoint = agent.make_checkpoint(
-                crate::AgentCheckpointStatus::Running,
+                crate::agent::AgentCheckpointStatus::Running,
                 attempt,
                 parent_id,
                 previous.as_ref(),
@@ -230,7 +230,7 @@ impl Fleet {
             Err(error) => {
                 if agent.checkpoints_enabled() {
                     let checkpoint = agent.make_checkpoint(
-                        crate::AgentCheckpointStatus::Error,
+                        crate::agent::AgentCheckpointStatus::Error,
                         attempt,
                         running_checkpoint_id,
                         previous.as_ref(),
@@ -306,9 +306,9 @@ impl Fleet {
         if state.agent.checkpoints_enabled() {
             let checkpoint = state.agent.make_checkpoint(
                 if failure.is_some() {
-                    crate::AgentCheckpointStatus::Error
+                    crate::agent::AgentCheckpointStatus::Error
                 } else {
-                    crate::AgentCheckpointStatus::Succeeded
+                    crate::agent::AgentCheckpointStatus::Succeeded
                 },
                 state.attempt,
                 state.running_checkpoint_id.clone(),
@@ -620,7 +620,7 @@ fn save_agent_error_checkpoint(state: &AgentFleetRun, error: String) {
         return;
     }
     let checkpoint = state.agent.make_checkpoint(
-        crate::AgentCheckpointStatus::Error,
+        crate::agent::AgentCheckpointStatus::Error,
         state.attempt,
         state.running_checkpoint_id.clone(),
         state.previous.as_ref(),

@@ -19,12 +19,10 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::instance::InstanceId;
 use crate::r#loop::{Loop, LoopAttempt, LoopOutcome};
-use crate::sessions::{data_dir, data_dir_for_command};
-use crate::{
-    Command, Error, Fleet, InstanceId, Result, Run, RunOptions, SessionOutput, SessionRecord,
-    SessionStore, SystemPrompt,
-};
+use crate::sessions::{SessionRecord, SessionStore, data_dir, data_dir_for_command};
+use crate::{Command, Error, Fleet, Result, Run, RunOptions, SessionOutput, SystemPrompt};
 
 /// Current on-disk checkpoint schema.
 pub const AGENT_CHECKPOINT_VERSION: u32 = 1;

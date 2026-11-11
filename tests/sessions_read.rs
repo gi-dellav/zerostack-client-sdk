@@ -4,7 +4,8 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use zerostack_client_sdk::{Command, Error, SessionStore};
+use zerostack_client_sdk::sessions::SessionStore;
+use zerostack_client_sdk::{Command, Error};
 
 const SESSION_A: &str = r#"{
   "id": "aaaaaaaa-1111",
@@ -163,7 +164,7 @@ fn typed_fields_tools_and_prompts_are_exposed() {
     assert_eq!(session.prompt.as_ref().unwrap().name, "default");
     assert_eq!(
         session.prompt.as_ref().unwrap().source,
-        zerostack_client_sdk::PromptSource::UserFile
+        zerostack_client_sdk::sessions::PromptSource::UserFile
     );
     assert_eq!(session.compactions[0].token_savings, 40);
     assert!(session.extra.contains_key("brand_new_field"));

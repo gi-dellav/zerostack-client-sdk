@@ -7,7 +7,10 @@ mod support;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
-use zerostack_client_sdk::{AsyncInstance, Command, Error, InstanceState, Signal, SpawnOptions};
+use zerostack_client_sdk::asynchronous::AsyncInstance;
+use zerostack_client_sdk::instance::{InstanceId, SpawnOptions};
+use zerostack_client_sdk::status::{InstanceState, Signal};
+use zerostack_client_sdk::{Command, Error};
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);
@@ -133,7 +136,7 @@ async fn capture_files_do_not_clobber_existing_paths() {
     let dir = support::temp_dir();
     let logs = dir.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
-    let id = zerostack_client_sdk::InstanceId::new();
+    let id = InstanceId::new();
     let existing = logs.join(format!("{id}.stdout"));
     support::write(&existing, "keep me");
     let command = cmd(dir.path(), "echo replaced");

@@ -6,13 +6,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::{AsyncAgent, AsyncInstance, AsyncSessionStore};
-use crate::agent::{AgentExecution, AgentOutput, exit_error};
-use crate::fleet::InstanceSnapshot;
-use crate::status::Signal;
-use crate::{
-    AgentCheckpointStatus, Command, Error, FleetOptions, InstanceId, InstanceState, Output,
-    PrintOutput, Result, SessionOutput, SessionRecord, SpawnOptions,
-};
+use crate::agent::{AgentCheckpointStatus, AgentExecution, AgentOutput, exit_error};
+use crate::fleet::{FleetOptions, InstanceSnapshot};
+use crate::instance::{InstanceId, Output, SpawnOptions};
+use crate::run::PrintOutput;
+use crate::sessions::SessionRecord;
+use crate::status::{InstanceState, Signal};
+use crate::{Command, Error, Result, SessionOutput};
 
 const EVENT_QUEUE: usize = 1024;
 

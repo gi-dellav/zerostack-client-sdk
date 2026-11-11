@@ -9,7 +9,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
-use crate::{Binary, Capabilities, Error, Result, SessionRecord, SystemPrompt};
+use crate::binary::Capabilities;
+use crate::sessions::SessionRecord;
+use crate::{Binary, Error, Result, SystemPrompt};
 
 /// How zerostack runs. Only one mode may be selected; setting a mode replaces
 /// the previous one, so an impossible combination cannot be built.
@@ -1842,7 +1844,7 @@ mod tests {
         assert!(c.has_flag("--print"));
 
         let caps = Capabilities {
-            version: Some(crate::MIN_ZEROSTACK_VERSION.into()),
+            version: Some(crate::binary::MIN_ZEROSTACK_VERSION.into()),
             ..Capabilities::default()
         };
         assert!(c.check_capabilities(&caps).is_ok());

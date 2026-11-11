@@ -3,10 +3,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::{
-    Capture, Command, Error, Instance, Mode, Output, OutputObserver, Result, SessionRecord,
-    SessionStore, SpawnOptions,
-};
+use crate::instance::{Capture, Instance, Output, OutputObserver, SpawnOptions};
+use crate::sessions::{SessionRecord, SessionStore};
+use crate::{Command, Error, Mode, Result};
 
 /// Default wall-clock budget for a one-shot run.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -35,7 +34,7 @@ pub struct PrintOutput {
 }
 
 impl PrintOutput {
-    pub(crate) fn from_parts(status: crate::ExitStatus, output: Output) -> Self {
+    pub(crate) fn from_parts(status: crate::instance::ExitStatus, output: Output) -> Self {
         Self {
             text: output.stdout.trim_end().to_string(),
             stdout: output.stdout,
@@ -461,7 +460,7 @@ mod tests {
     #[test]
     fn text_is_stdout_without_trailing_newline() {
         let out = PrintOutput::from_parts(
-            crate::ExitStatus {
+            crate::instance::ExitStatus {
                 code: Some(0),
                 success: true,
                 signal: None,

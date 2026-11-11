@@ -6,9 +6,9 @@ mod support;
 
 use std::path::Path;
 
-use zerostack_client_sdk::{
-    AgentCheckpointStatus, AsyncAgent, AsyncFleet, AsyncLoop, Command, LoopOptions, PermissionMode,
-};
+use zerostack_client_sdk::agent::AgentCheckpointStatus;
+use zerostack_client_sdk::r#loop::LoopOptions;
+use zerostack_client_sdk::{AsyncAgent, AsyncFleet, AsyncLoop, Command, PermissionMode};
 
 const ASYNC_AGENT_STUB: &str = r#"count=0
 if [ -f "$ZS_DATA_DIR/attempts" ]; then count=$(cat "$ZS_DATA_DIR/attempts"); fi

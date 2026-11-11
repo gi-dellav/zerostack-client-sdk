@@ -4,10 +4,10 @@ mod support;
 
 use std::path::Path;
 
-use zerostack_client_sdk::{
-    Agent, AgentCheckpointStatus, Command, Conversation, Error, Fleet, Loop, LoopFailure,
-    LoopOptions, PermissionMode, Run, SessionStore,
-};
+use zerostack_client_sdk::agent::AgentCheckpointStatus;
+use zerostack_client_sdk::r#loop::{Loop, LoopFailure, LoopOptions};
+use zerostack_client_sdk::sessions::SessionStore;
+use zerostack_client_sdk::{Agent, Command, Conversation, Error, Fleet, PermissionMode, Run};
 
 /// Writes one session per attempt, records a global attempt counter in the
 /// data dir, and exits non-zero while the counter is below `STUB_FAIL_UNTIL`.

@@ -5,12 +5,14 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{AsyncFleet, AsyncLoop, AsyncRun, AsyncSessionStore};
-use crate::agent::{AgentExecution, exit_error};
-use crate::r#loop::{LoopAttempt, LoopOutcome};
-use crate::{
-    Agent, AgentCheckpoint, AgentCheckpointStatus, AgentCheckpoints, AgentOutput, Command, Error,
-    InstanceId, Result, RunOptions, SessionRecord,
+use crate::agent::{
+    Agent, AgentCheckpoint, AgentCheckpointStatus, AgentCheckpoints, AgentExecution, AgentOutput,
+    exit_error,
 };
+use crate::instance::InstanceId;
+use crate::r#loop::{LoopAttempt, LoopOutcome};
+use crate::sessions::SessionRecord;
+use crate::{Command, Error, Result, RunOptions};
 
 /// A reusable, checkpointed async agent.
 ///

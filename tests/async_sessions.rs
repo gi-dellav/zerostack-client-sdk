@@ -6,7 +6,8 @@ mod support;
 
 use std::time::Duration;
 
-use zerostack_client_sdk::{AsyncSessionStore, Command};
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::asynchronous::AsyncSessionStore;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_store_lists_and_finds_records() {

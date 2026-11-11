@@ -14,20 +14,20 @@ use zerostack_client_sdk::Binary;
 /// stub scripts and tests that spawn must not overlap.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Build non-exhaustive [`FleetOptions`](zerostack_client_sdk::FleetOptions).
+/// Build non-exhaustive [`FleetOptions`](zerostack_client_sdk::fleet::FleetOptions).
 pub fn fleet_options(
-    configure: impl FnOnce(&mut zerostack_client_sdk::FleetOptions),
-) -> zerostack_client_sdk::FleetOptions {
-    let mut options = zerostack_client_sdk::FleetOptions::default();
+    configure: impl FnOnce(&mut zerostack_client_sdk::fleet::FleetOptions),
+) -> zerostack_client_sdk::fleet::FleetOptions {
+    let mut options = zerostack_client_sdk::fleet::FleetOptions::default();
     configure(&mut options);
     options
 }
 
-/// Build non-exhaustive [`SpawnOptions`](zerostack_client_sdk::SpawnOptions).
+/// Build non-exhaustive [`SpawnOptions`](zerostack_client_sdk::instance::SpawnOptions).
 pub fn spawn_options(
-    configure: impl FnOnce(&mut zerostack_client_sdk::SpawnOptions),
-) -> zerostack_client_sdk::SpawnOptions {
-    let mut options = zerostack_client_sdk::SpawnOptions::default();
+    configure: impl FnOnce(&mut zerostack_client_sdk::instance::SpawnOptions),
+) -> zerostack_client_sdk::instance::SpawnOptions {
+    let mut options = zerostack_client_sdk::instance::SpawnOptions::default();
     configure(&mut options);
     options
 }

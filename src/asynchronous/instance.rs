@@ -12,13 +12,14 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::AsyncStatusListener;
+use crate::instance::{Capture, InstanceId};
 use crate::instance::{
     ExitStatus, Output, OutputEvent, OutputObserver, SpawnOptions, Stream, absolute_socket_path,
     decode_utf8, kill_group,
 };
 use crate::status::{InstanceState, Signal};
 use crate::sync::lock as lock_mutex;
-use crate::{Command, Error, InstanceId, Result};
+use crate::{Command, Error, Result};
 
 /// A running (or finished) zerostack process driven by Tokio.
 ///
@@ -96,8 +97,8 @@ impl AsyncInstance {
         std_command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut capture_files = None;
         match &opts.capture {
-            crate::Capture::Piped => {}
-            crate::Capture::Files { dir } => {
+            Capture::Piped => {}
+            Capture::Files { dir } => {
                 crate::instance::create_capture_dir(dir)?;
                 let out_path = dir.join(format!("{id}.stdout"));
                 let err_path = dir.join(format!("{id}.stderr"));

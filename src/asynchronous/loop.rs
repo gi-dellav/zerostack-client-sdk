@@ -9,8 +9,10 @@ use std::time::SystemTime;
 use tokio::time::Instant;
 
 use super::{AsyncAgent, AsyncFleet};
+use crate::agent::{AgentCheckpoint, AgentCheckpointStatus};
+use crate::instance::InstanceId;
 use crate::r#loop::{LoopAttempt, LoopFailure, LoopOptions, LoopOutcome};
-use crate::{AgentCheckpoint, AgentCheckpointStatus, Command, Error, InstanceId, Result};
+use crate::{Command, Error, Result};
 
 /// A checkpointed retry loop for async agents.
 ///

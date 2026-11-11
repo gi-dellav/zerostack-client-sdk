@@ -4,7 +4,8 @@ mod support;
 
 use std::time::Duration;
 
-use zerostack_client_sdk::{Capture, Command, Error, Instance, Mode, PermissionMode, SpawnOptions};
+use zerostack_client_sdk::instance::{Capture, Instance, SpawnOptions};
+use zerostack_client_sdk::{Command, Error, Mode, PermissionMode};
 
 const ECHO_STUB: &str = r#"echo "cwd=$PWD"
 for arg in "$@"; do echo "arg=$arg"; done

@@ -5,9 +5,9 @@
 //! after the first, so the agent sees the full conversation history without
 //! the SDK driving a TUI or a protocol server.
 
-use crate::{
-    Command, Error, InstanceId, Result, Run, RunOptions, SessionOutput, SessionRecord, SessionStore,
-};
+use crate::instance::InstanceId;
+use crate::sessions::{SessionRecord, SessionStore};
+use crate::{Command, Error, Result, Run, RunOptions, SessionOutput};
 
 /// A stateful conversation backed by zerostack sessions.
 ///

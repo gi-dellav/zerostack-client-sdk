@@ -7,7 +7,8 @@ mod support;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
-use zerostack_client_sdk::{AsyncFleet, Command, Error, InstanceState, Signal};
+use zerostack_client_sdk::status::{InstanceState, Signal};
+use zerostack_client_sdk::{AsyncFleet, Command, Error};
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

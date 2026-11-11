@@ -5,7 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-use zerostack_client_sdk::{Error, InstanceState, Signal, StatusListener};
+use zerostack_client_sdk::Error;
+use zerostack_client_sdk::status::{InstanceState, Signal, StatusListener};
 
 mod support;
 

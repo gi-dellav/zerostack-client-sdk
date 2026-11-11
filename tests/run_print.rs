@@ -5,6 +5,8 @@ mod support;
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
+use zerostack_client_sdk::sessions::SessionStore;
+use zerostack_client_sdk::status::StatusListener;
 use zerostack_client_sdk::{Binary, Command, Error, PermissionMode, Run, RunOptions};
 
 fn stub_command(dir: &std::path::Path, body: &str) -> Command {
@@ -130,7 +132,7 @@ fn real_run_leaves_a_session_file_findable_by_name() {
 
     Run::shell(&command, "echo recorded").unwrap();
 
-    let store = zerostack_client_sdk::SessionStore::at(&data);
+    let store = SessionStore::at(&data);
     let session = store
         .find_by_name("sdk-session-run")
         .unwrap()
@@ -169,7 +171,7 @@ fn real_binary_accepts_the_status_socket_flag() {
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let socket = dir.path().join("sock/run.sock");
-    let listener = zerostack_client_sdk::StatusListener::bind(&socket).unwrap();
+    let listener = StatusListener::bind(&socket).unwrap();
 
     let command = Command::new(&binary)
         .data_dir(dir.path().join("data"))
@@ -312,7 +314,7 @@ fn run_options_configure_capture_and_timeout() {
 fn run_options_stream_live_output() {
     use std::sync::{Arc, Mutex};
 
-    use zerostack_client_sdk::{OutputEvent, OutputObserver, Stream};
+    use zerostack_client_sdk::instance::{OutputEvent, OutputObserver, Stream};
 
     let dir = support::temp_dir();
     let command = stub_command(dir.path(), "echo one\necho two >&2");
