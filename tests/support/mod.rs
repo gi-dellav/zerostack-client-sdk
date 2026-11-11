@@ -38,10 +38,14 @@ pub fn spawn_options(
 /// long (`/var/folders/...`), so prefer `/tmp` with a tiny prefix.
 pub fn temp_dir() -> TempDir {
     #[cfg(unix)]
-    if Path::new("/tmp").is_dir()
-        && let Ok(dir) = tempfile::Builder::new().prefix("zs-").tempdir_in("/tmp")
-    {
-        return dir;
+    if Path::new("/tmp").is_dir() {
+        // macOS makes `/tmp` a symlink to `/private/tmp`; a child's `getcwd`
+        // reports the resolved path, so create the directory at the real one
+        // to keep paths comparable.
+        let base = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        if let Ok(dir) = tempfile::Builder::new().prefix("zs-").tempdir_in(base) {
+            return dir;
+        }
     }
     tempfile::Builder::new()
         .prefix("zs-")
