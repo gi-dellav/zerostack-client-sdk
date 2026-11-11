@@ -198,15 +198,24 @@ impl AsyncSessionStore {
     }
 
     /// Wait up to `timeout` for a session with this exact id to appear.
+    ///
+    /// A missing or not-yet-readable file is retried, so a partial write is
+    /// tolerated. An invalid id is reported immediately. A file that never
+    /// becomes readable before the timeout returns `Ok(None)` with a warning.
     pub async fn wait_for_id(&self, id: &str, timeout: Duration) -> Result<Option<SessionRecord>> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_protocol_error = None;
         loop {
             match self.load(id).await {
                 Ok(session) => return Ok(Some(session)),
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(Error::Protocol(error)) => last_protocol_error = Some(error),
                 Err(e) => return Err(e),
             }
             if tokio::time::Instant::now() >= deadline {
+                if let Some(error) = last_protocol_error {
+                    log::warn!("session {id} did not become readable before the timeout: {error}");
+                }
                 return Ok(None);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

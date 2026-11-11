@@ -48,6 +48,12 @@ impl AsyncInstance {
     /// then starts it as the leader of a fresh process group on Unix.
     pub async fn spawn(command: &Command, mut opts: SpawnOptions) -> Result<Self> {
         let id = opts.id.clone().unwrap_or_default();
+        if !crate::path::is_safe_component(id.as_str()) {
+            return Err(Error::InvalidArgs(format!(
+                "instance id {:?} is not a safe filename component",
+                id.as_str()
+            )));
+        }
         let events = AsyncOutputBus::new(opts.output_observer.take());
         let mut command = command.clone();
 
@@ -91,11 +97,17 @@ impl AsyncInstance {
         match &opts.capture {
             crate::Capture::Piped => {}
             crate::Capture::Files { dir } => {
-                tokio::fs::create_dir_all(dir).await?;
+                crate::instance::create_capture_dir(dir)?;
                 let out_path = dir.join(format!("{id}.stdout"));
                 let err_path = dir.join(format!("{id}.stderr"));
-                let out_file = tokio::fs::File::create(&out_path).await?;
-                let err_file = tokio::fs::File::create(&err_path).await?;
+                let out_file = create_capture_file(&out_path).await?;
+                let err_file = match create_capture_file(&err_path).await {
+                    Ok(file) => file,
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&out_path).await;
+                        return Err(Error::Io(e));
+                    }
+                };
                 std_command.stdout(Stdio::from(out_file.into_std().await));
                 std_command.stderr(Stdio::from(err_file.into_std().await));
                 capture_files = Some((out_path, err_path));
@@ -484,6 +496,16 @@ impl AsyncSink {
         };
         read_capped_async(&path, self.cap).await
     }
+}
+
+async fn create_capture_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    options.open(path).await
 }
 
 async fn read_capped_async(path: &Path, cap: usize) -> (String, bool) {

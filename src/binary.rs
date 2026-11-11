@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -13,6 +14,10 @@ pub const ENV_BIN: &str = "ZS_BIN";
 
 /// Oldest `zerostack` release this SDK is built against.
 pub const MIN_ZEROSTACK_VERSION: &str = "1.8.0";
+
+/// The upstream zerostack installation script.
+pub const INSTALL_SCRIPT_URL: &str =
+    "https://raw.githubusercontent.com/gi-dellav/zerostack/main/install.sh";
 
 /// What a `zerostack` build advertises in `--help`.
 ///
@@ -138,6 +143,111 @@ impl Binary {
             }
         }
         Err(Error::BinaryNotFound)
+    }
+
+    /// Install zerostack with the upstream install script.
+    ///
+    /// The binary is installed to `$HOME/.local/bin/zerostack` on Unix. The
+    /// script downloads the latest GitHub release, so this requires network
+    /// access, `curl`, and `bash`. Use [`Binary::install_to`] for a custom
+    /// directory.
+    ///
+    /// This executes code fetched from [`INSTALL_SCRIPT_URL`]; only call it
+    /// when you trust that release channel.
+    pub fn install() -> Result<Self> {
+        Self::install_to(default_install_dir()?)
+    }
+
+    /// Install zerostack into `dir` with the upstream install script.
+    ///
+    /// The returned [`Binary`] points at `<dir>/zerostack`; `dir` is not added
+    /// to `PATH`.
+    pub fn install_to(dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::install_with_script(INSTALL_SCRIPT_URL, &dir.into())
+    }
+
+    /// Async form of [`Binary::install`].
+    #[cfg(feature = "async")]
+    pub async fn install_async() -> Result<Self> {
+        Self::install_to_async(default_install_dir()?).await
+    }
+
+    /// Async form of [`Binary::install_to`].
+    #[cfg(feature = "async")]
+    pub async fn install_to_async(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        tokio::task::spawn_blocking(move || Self::install_with_script(INSTALL_SCRIPT_URL, &dir))
+            .await
+            .map_err(|e| Error::Install(format!("installer task failed: {e}")))?
+    }
+
+    /// Run the installer script at `script_url`, installing into `dir`.
+    pub(crate) fn install_with_script(script_url: &str, dir: &Path) -> Result<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = (script_url, dir);
+            return Err(Error::Unsupported {
+                feature: "zerostack installer",
+                hint: "the upstream install script supports Linux and macOS only".into(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            let downloaded = StdCommand::new("curl")
+                .args(["-fsSL", "--max-time", "300", script_url])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(Error::Spawn)?;
+            if !downloaded.status.success() {
+                return Err(Error::Install(format!(
+                    "could not download {script_url} (status {}): {}",
+                    downloaded.status,
+                    tail(&String::from_utf8_lossy(&downloaded.stderr))
+                )));
+            }
+
+            let mut installer = StdCommand::new("bash")
+                .arg("-s")
+                .arg("--")
+                .arg("--dir")
+                .arg(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(Error::Spawn)?;
+            let Some(mut stdin) = installer.stdin.take() else {
+                let _ = installer.kill();
+                let _ = installer.wait();
+                return Err(Error::Install("installer stdin was not piped".into()));
+            };
+            if let Err(e) = stdin.write_all(&downloaded.stdout) {
+                let _ = installer.kill();
+                let _ = installer.wait();
+                return Err(Error::Io(e));
+            }
+            drop(stdin);
+
+            let output = installer.wait_with_output()?;
+            if !output.status.success() {
+                return Err(Error::Install(format!(
+                    "installer exited with status {}: {}",
+                    output.status,
+                    tail(&String::from_utf8_lossy(&output.stderr))
+                )));
+            }
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                log::debug!("{line}");
+            }
+            let path = dir.join(EXE_NAME);
+            if !path.is_file() {
+                return Err(Error::Install(format!(
+                    "installer finished but {} does not exist",
+                    path.display()
+                )));
+            }
+            Ok(Self::at(path))
+        }
     }
 
     /// Path to the executable.
@@ -295,6 +405,18 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
+fn default_install_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map(|home| home.join(".local/bin"))
+        .ok_or_else(|| {
+            Error::Install(
+                "could not determine HOME for the default ~/.local/bin install directory".into(),
+            )
+        })
+}
+
 fn parse_version(out: &str) -> Option<String> {
     out.split_whitespace().last().map(|v| v.to_string())
 }
@@ -438,5 +560,67 @@ Options:
 
         let unknown = Capabilities::default();
         assert!(unknown.ensure_min_version().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_script_installs_the_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("install.sh");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+dir=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dir) dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$dir"
+printf '#!/bin/sh\necho "zerostack 1.8.5"\n' > "$dir/zerostack"
+chmod +x "$dir/zerostack"
+"#,
+        )
+        .unwrap();
+        let target = dir.path().join("bin");
+
+        let binary =
+            Binary::install_with_script(&format!("file://{}", script.display()), &target).unwrap();
+        assert_eq!(binary.path(), target.join("zerostack"));
+        assert_eq!(binary.version().unwrap(), "1.8.5");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_script_failures_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("install.sh");
+        std::fs::write(&script, "#!/usr/bin/env bash\necho nope >&2\nexit 7\n").unwrap();
+
+        let err = Binary::install_with_script(
+            &format!("file://{}", script.display()),
+            &dir.path().join("bin"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Install(_)), "{err}");
+        assert!(err.to_string().contains('7'), "{err}");
+        assert!(err.to_string().contains("nope"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_script_must_create_the_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("install.sh");
+        std::fs::write(&script, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+
+        let err = Binary::install_with_script(
+            &format!("file://{}", script.display()),
+            &dir.path().join("bin"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Install(_)), "{err}");
     }
 }

@@ -32,6 +32,28 @@ preflight manually.
 | --- | --- |
 | 0.1.x | >= 1.8.0, tested with 1.8.5 |
 
+## Installing zerostack
+
+If zerostack is not installed, the SDK can run the upstream install script for you:
+
+```rust,no_run
+# fn main() -> zerostack_client_sdk::Result<()> {
+use zerostack_client_sdk::Binary;
+
+let binary = Binary::install()?;
+println!("installed at {}", binary.path().display());
+# Ok(())
+# }
+```
+
+This downloads the latest GitHub release with `curl` and runs the official script with `bash`, so it
+needs network access and those programs. It executes code fetched from the network; only call it
+when you trust the zerostack release channel. The default destination is `$HOME/.local/bin/zerostack`;
+the returned `Binary` points at it even when that directory is not on `PATH`. Use
+`Binary::install_to(dir)` for a custom directory. With the `async` feature,
+`Binary::install_async()` and `Binary::install_to_async(dir)` are available. The installer supports
+Linux and macOS.
+
 ## Example
 
 ```rust,no_run
@@ -141,12 +163,21 @@ uses zerostack's documented provider environment variables, while
   command's child environment, falling back to `SessionStore::discover`.
 * Live output events require `Capture::Piped` (the default); file capture is designed for runs
   whose output should never grow the SDK's heap.
+* `Capture::Files` creates new capture files with mode 0600 on Unix (and new directories with
+  mode 0700). It never overwrites an existing `<id>.stdout`/`<id>.stderr`; a collision is an
+  `Error::Io`.
+* Concurrent `Run::print_session`/`AsyncRun::print_session` calls that use the same explicit
+  `--name` are serialized by the SDK so each caller finds its own session. On Unix the lock is
+  cross-process; other writers are not coordinated. Distinct names remain the fastest option.
 * A running status listener must not stall: zerostack's sender blocks on `connect`/`write`.
   `StatusListener::bind` creates missing parent directories as 0700 and restricts the socket
   itself to the owner, but never chmods an existing directory (which could be shared `/tmp`).
   It only replaces a stale socket; a regular file, symlink, or live socket is refused.
 * Session files are zerostack's internal format. The SDK parses them defensively, never writes
-  them, and keeps unknown fields in `SessionRecord::extra`.
+  them, and keeps unknown fields in `SessionRecord::extra`. A file caught mid-write is retried by
+  `wait_for_id`; if it never becomes readable before the timeout, the wait returns `None`.
+* `InstanceId` and session ids deserialized from JSON are validated as single filename components,
+  and malformed serialized `Command` indices are rejected instead of panicking later.
 * On Unix, an instance owns its process group: `terminate`/`kill` signal the whole group, and
   reaping the direct child also kills surviving descendants. A descendant that daemonizes into a
   new session/process group can escape; output reads are bounded by

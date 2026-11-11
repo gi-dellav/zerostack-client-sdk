@@ -19,12 +19,26 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// SDK-side identifier for one instance.
 ///
 /// Not a zerostack session id: it is assigned before the process starts and is
-/// also a safe filename component.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+/// also a safe filename component. Deserialized ids are validated, so an id
+/// read from untrusted JSON cannot escape the capture directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 #[serde(transparent)]
 pub struct InstanceId(String);
+
+impl<'de> serde::Deserialize<'de> for InstanceId {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <String as serde::Deserialize>::deserialize(deserializer)?;
+        if !crate::path::is_safe_component(&raw) {
+            return Err(serde::de::Error::custom(format!(
+                "invalid InstanceId {raw:?}: must be a single filename component"
+            )));
+        }
+        Ok(Self(raw))
+    }
+}
 
 impl InstanceId {
     /// Mint an id. Callers only need this to pre-assign one through
@@ -170,6 +184,10 @@ pub enum Capture {
     Piped,
     /// Written to `<dir>/<instance-id>.stdout` and `.stderr` so a long run
     /// cannot grow the SDK's heap.
+    ///
+    /// New files are owner-only (0600 on Unix) and are never overwritten: an
+    /// existing path makes spawn fail with [`crate::Error::Io`]. Missing
+    /// directories are created with mode 0700 on Unix.
     Files {
         /// Directory for the capture files; created on spawn.
         dir: PathBuf,
@@ -343,6 +361,12 @@ impl Instance {
     /// reaping target that whole group.
     pub fn spawn(command: &Command, mut opts: SpawnOptions) -> Result<Self> {
         let id = opts.id.clone().unwrap_or_default();
+        if !crate::path::is_safe_component(id.as_str()) {
+            return Err(Error::InvalidArgs(format!(
+                "instance id {:?} is not a safe filename component",
+                id.as_str()
+            )));
+        }
         let events = OutputBus::new(opts.output_observer.take());
         let mut command = command.clone();
 
@@ -393,11 +417,19 @@ impl Instance {
         match &opts.capture {
             Capture::Piped => {}
             Capture::Files { dir } => {
-                std::fs::create_dir_all(dir)?;
+                create_capture_dir(dir)?;
                 let out_path = dir.join(format!("{id}.stdout"));
                 let err_path = dir.join(format!("{id}.stderr"));
-                std_command.stdout(Stdio::from(File::create(&out_path)?));
-                std_command.stderr(Stdio::from(File::create(&err_path)?));
+                let out_file = create_capture_file(&out_path)?;
+                let err_file = match create_capture_file(&err_path) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&out_path);
+                        return Err(Error::Io(e));
+                    }
+                };
+                std_command.stdout(Stdio::from(out_file));
+                std_command.stderr(Stdio::from(err_file));
                 capture_files = Some((out_path, err_path));
             }
         }
@@ -709,6 +741,32 @@ pub(crate) fn kill_group(_pid: u32, _signal: i32) -> bool {
     false
 }
 
+pub(crate) fn create_capture_dir(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    Ok(())
+}
+
+fn create_capture_file(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 pub(crate) fn absolute_socket_path(path: &Path) -> PathBuf {
     if path.is_relative() {
         std::env::current_dir()
@@ -961,6 +1019,23 @@ mod tests {
             "zs-1"
         );
 
+        for raw in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+            "a\0b",
+        ] {
+            let json = serde_json::to_string(raw).unwrap();
+            assert!(
+                serde_json::from_str::<InstanceId>(&json).is_err(),
+                "{raw:?} must be rejected"
+            );
+        }
+
         let opts = SpawnOptions::default()
             .session_name("s")
             .files_in("/tmp/out");
@@ -969,6 +1044,10 @@ mod tests {
         assert_eq!(back.capture, opts.capture);
         assert_eq!(back.session_name, opts.session_name);
         assert!(back.output_observer.is_none());
+
+        let mut bad = serde_json::to_value(SpawnOptions::default()).unwrap();
+        bad["id"] = serde_json::json!("../../escape");
+        assert!(serde_json::from_value::<SpawnOptions>(bad).is_err());
     }
 
     #[test]

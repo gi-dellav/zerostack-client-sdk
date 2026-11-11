@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::{
     AsyncConversation, AsyncRun, Command, Error, PermissionMode, RunOptions,
@@ -134,4 +134,37 @@ async fn conversation_keeps_the_session_across_turns() {
     assert_eq!(conversation.session_id(), Some("sess-1"));
     assert!(second.output.text.contains("session=sess-1"));
     assert_eq!(conversation.last_session().unwrap().id, "sess-1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_same_name_sessions_are_serialized() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(
+        dir.path(),
+        "zerostack-concurrent",
+        support::CONCURRENT_SESSION_STUB,
+    );
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"));
+    let options = RunOptions::default().session_name("shared");
+
+    let started = Instant::now();
+    let (first, second) = tokio::join!(
+        AsyncRun::print_session_with_options(&command, "first", &options),
+        AsyncRun::print_session_with_options(&command, "second", &options)
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "same-name runs were not serialized: {elapsed:?}"
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let first_session = first.session.expect("first session");
+    let second_session = second.session.expect("second session");
+    assert_ne!(first_session.id, second_session.id);
+    assert!(first_session.messages[0].content.contains("first"));
+    assert!(second_session.messages[0].content.contains("second"));
 }

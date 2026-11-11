@@ -55,6 +55,41 @@ async fn wait_for_name_observes_a_late_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_id_retries_a_partial_write() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    let path = data.join("sessions/partial.json");
+    let store = AsyncSessionStore::at(&data);
+    support::write(&path, r#"{"id":"partial","name":"#);
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        support::write(&path, r#"{"id":"partial","name":"completed"}"#);
+    });
+
+    let session = store
+        .wait_for_id("partial", Duration::from_secs(2))
+        .await
+        .unwrap()
+        .expect("completed session");
+    assert_eq!(session.name, "completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_id_returns_none_for_a_permanently_unreadable_file() {
+    let dir = support::temp_dir();
+    let data = dir.path().join("data");
+    support::write(data.join("sessions/broken.json"), "{ not json");
+    let store = AsyncSessionStore::at(&data);
+
+    let found = store
+        .wait_for_id("broken", Duration::from_millis(75))
+        .await
+        .unwrap();
+    assert!(found.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_capabilities_can_be_probed_asynchronously() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-probe", "echo hi");

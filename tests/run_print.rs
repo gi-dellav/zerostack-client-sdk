@@ -2,7 +2,8 @@
 
 mod support;
 
-use std::time::Duration;
+use std::sync::Barrier;
+use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::{Binary, Command, Error, PermissionMode, Run, RunOptions};
 
@@ -491,4 +492,43 @@ fn print_session_continues_the_most_recent_session() {
         "{}",
         out.output.stdout
     );
+}
+
+#[test]
+fn concurrent_same_name_sessions_are_serialized() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(
+        dir.path(),
+        "zerostack-concurrent",
+        support::CONCURRENT_SESSION_STUB,
+    );
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"));
+    let options = RunOptions::default().session_name("shared");
+    let barrier = Barrier::new(2);
+
+    let started = Instant::now();
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            Run::print_session_with_options(&command, "first", &options).unwrap()
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            Run::print_session_with_options(&command, "second", &options).unwrap()
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "same-name runs were not serialized: {elapsed:?}"
+    );
+    let first_session = first.session.expect("first session");
+    let second_session = second.session.expect("second session");
+    assert_ne!(first_session.id, second_session.id);
+    assert!(first_session.messages[0].content.contains("first"));
+    assert!(second_session.messages[0].content.contains("second"));
 }

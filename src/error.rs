@@ -39,6 +39,10 @@ pub enum Error {
     /// The feature needs a `zerostack` build that has it compiled in.
     #[error("unsupported: this zerostack build has no {feature} support ({hint})")]
     Unsupported { feature: &'static str, hint: String },
+
+    /// The upstream installation script failed.
+    #[error("failed to install zerostack: {0}")]
+    Install(String),
 }
 
 /// Convenience alias for SDK results.

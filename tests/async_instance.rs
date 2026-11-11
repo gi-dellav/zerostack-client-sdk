@@ -104,6 +104,50 @@ async fn capture_to_files_keeps_output_out_of_memory() {
     assert!(written.iter().any(|name| name.ends_with(".stdout")));
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_files_and_new_directories_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = support::temp_dir();
+    let logs = dir.path().join("logs");
+    let command = cmd(dir.path(), "echo secret");
+
+    let mut instance = AsyncInstance::spawn(&command, SpawnOptions::default().files_in(&logs))
+        .await
+        .unwrap();
+    let (_, output) = instance
+        .wait_output(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, "secret\n");
+
+    let directory_mode = std::fs::metadata(&logs).unwrap().permissions().mode() & 0o777;
+    assert_eq!(directory_mode & 0o077, 0, "{directory_mode:o}");
+    for entry in std::fs::read_dir(&logs).unwrap().flatten() {
+        let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", entry.path().display());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_files_do_not_clobber_existing_paths() {
+    let dir = support::temp_dir();
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let id = zerostack_client_sdk::InstanceId::new();
+    let existing = logs.join(format!("{id}.stdout"));
+    support::write(&existing, "keep me");
+    let command = cmd(dir.path(), "echo replaced");
+
+    let err = AsyncInstance::spawn(&command, SpawnOptions::default().id(id).files_in(&logs))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep me");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminate_returns_within_the_grace_period() {
     let dir = support::temp_dir();

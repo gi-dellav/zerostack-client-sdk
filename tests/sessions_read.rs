@@ -410,6 +410,66 @@ fn wait_for_name_excluding_ignores_older_matches() {
 }
 
 #[test]
+fn wait_for_id_retries_a_partial_write() {
+    let dir = support::temp_dir();
+    let sessions = dir.path().join("sessions");
+    let store = SessionStore::from_sessions_dir(&sessions);
+    let path = sessions.join("partial.json");
+    support::write(&path, r#"{"id":"partial","name":"#);
+
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(75));
+        support::write(&writer_path, r#"{"id":"partial","name":"completed"}"#);
+    });
+
+    let found = store
+        .wait_for_id("partial", Duration::from_secs(2))
+        .unwrap()
+        .expect("the completed session is found");
+    writer.join().unwrap();
+    assert_eq!(found.name, "completed");
+}
+
+#[test]
+fn wait_for_name_retries_a_partial_write() {
+    let dir = support::temp_dir();
+    let sessions = dir.path().join("sessions");
+    let store = SessionStore::from_sessions_dir(&sessions);
+    let path = sessions.join("partial-name.json");
+    support::write(&path, r#"{"id":"partial-name","name":"#);
+
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(75));
+        support::write(
+            &writer_path,
+            r#"{"id":"partial-name","name":"appears-after-partial"}"#,
+        );
+    });
+
+    let found = store
+        .wait_for_name("appears-after-partial", Duration::from_secs(2))
+        .unwrap()
+        .expect("the completed session is found");
+    writer.join().unwrap();
+    assert_eq!(found.id, "partial-name");
+}
+
+#[test]
+fn wait_for_id_returns_none_for_a_permanently_unreadable_file() {
+    let dir = support::temp_dir();
+    let sessions = dir.path().join("sessions");
+    let store = SessionStore::from_sessions_dir(&sessions);
+    support::write(sessions.join("broken.json"), "{ not json");
+
+    let found = store
+        .wait_for_id("broken", Duration::from_millis(75))
+        .unwrap();
+    assert!(found.is_none());
+}
+
+#[test]
 fn wait_for_id_polls_until_the_file_appears() {
     let dir = support::temp_dir();
     let sessions = dir.path().join("sessions");

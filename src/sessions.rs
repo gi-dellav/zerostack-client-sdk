@@ -10,7 +10,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -527,17 +527,7 @@ impl SessionStore {
     }
 
     pub(crate) fn session_path(&self, id: &str) -> Result<PathBuf> {
-        let invalid = id.is_empty()
-            || id == "."
-            || id == ".."
-            || id.contains('/')
-            || id.contains('\\')
-            || id.contains('\0');
-        if invalid {
-            return Err(Error::InvalidArgs(format!("invalid session id {id:?}")));
-        }
-        let mut components = Path::new(id).components();
-        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        if !crate::path::is_safe_component(id) {
             return Err(Error::InvalidArgs(format!("invalid session id {id:?}")));
         }
         Ok(self.dir.join(format!("{id}.json")))
@@ -674,17 +664,23 @@ impl SessionStore {
 
     /// Wait up to `timeout` for a session with this exact id to appear.
     ///
-    /// A missing file is retried; an unreadable or invalid id is reported
-    /// immediately.
+    /// A missing or not-yet-readable file is retried, so a partial write is
+    /// tolerated. An invalid id is reported immediately. A file that never
+    /// becomes readable before the timeout returns `Ok(None)` with a warning.
     pub fn wait_for_id(&self, id: &str, timeout: Duration) -> Result<Option<SessionRecord>> {
         let deadline = Instant::now() + timeout;
+        let mut last_protocol_error = None;
         loop {
             match self.load(id) {
                 Ok(session) => return Ok(Some(session)),
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(Error::Protocol(error)) => last_protocol_error = Some(error),
                 Err(e) => return Err(e),
             }
             if Instant::now() >= deadline {
+                if let Some(error) = last_protocol_error {
+                    log::warn!("session {id} did not become readable before the timeout: {error}");
+                }
                 return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(25));

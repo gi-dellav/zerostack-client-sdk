@@ -179,7 +179,8 @@ impl Run {
     /// [`RunOptions::session_name`] is set, so the session file can be found
     /// reliably even when several runs happen concurrently. Reusing an
     /// existing name is safe: the wait ignores session ids that predate the
-    /// spawn and returns only the new record. A command that resumes
+    /// spawn and returns only the new record. Concurrent calls that reuse the
+    /// same explicit name are serialized by the SDK. A command that resumes
     /// (`--session`) or continues (`--continue`) an existing session is
     /// correlated by that session's id instead, and keeps its original name.
     pub fn print_session(command: &Command, prompt: &str) -> Result<SessionOutput> {
@@ -280,6 +281,7 @@ impl Run {
                     .filter(|name| !name.is_empty())
                     .map(|name| name.to_string_lossy().into_owned())
             });
+        let has_explicit_name = explicit_name.is_some();
         let session_name = if want_session {
             if resumes_existing {
                 // A resumed session keeps its own name; an auto-generated one
@@ -296,6 +298,20 @@ impl Run {
             explicit_name
         };
         spawn.session_name = session_name.clone();
+
+        // Serialize runs that reuse the same explicit name. The lock must be
+        // held from before the pre-spawn snapshot through the final lookup.
+        let _name_lock = if session_enabled && !resumes_existing && has_explicit_name {
+            match session_name.as_deref() {
+                Some(name) => Some(crate::session_lock::SessionNameLock::acquire(
+                    store.dir(),
+                    name,
+                )?),
+                None => None,
+            }
+        } else {
+            None
+        };
 
         // A reused --name must not return a session left by an earlier run.
         let known_ids: Vec<String> = match (&session_name, session_enabled, resumes_existing) {

@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.features || 'default' }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            features: ""
+          - os: ubuntu-latest
+            features: "--features async"
+          - os: macos-latest
+            features: ""
+          - os: macos-latest
+            features: "--features async"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked ${{ matrix.features }}
+
+  msrv:
+    name: MSRV 1.88
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets --all-features
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --all-features
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package --locked --allow-dirty
+
+  real-zerostack:
+    name: real zerostack 1.8.5
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install zerostack v1.8.5
+        run: |
+          set -euo pipefail
+          url="https://github.com/gi-dellav/zerostack/releases/download/v1.8.5/zerostack-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL --max-time 300 -o "$RUNNER_TEMP/zerostack.tar.gz" "$url"
+          mkdir -p "$RUNNER_TEMP/zerostack"
+          tar xzf "$RUNNER_TEMP/zerostack.tar.gz" -C "$RUNNER_TEMP/zerostack"
+          bin="$(find "$RUNNER_TEMP/zerostack" -type f \( -name zerostack -o -name 'zerostack-*' \) | head -n 1)"
+          test -n "$bin"
+          chmod +x "$bin"
+          "$bin" --version
+          "$bin" --version | grep -q '1\.8\.5'
+          echo "ZS_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Test against real zerostack
+        run: cargo test --locked --features async

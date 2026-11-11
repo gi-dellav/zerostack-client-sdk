@@ -134,6 +134,7 @@ impl serde::Serialize for Arg {
 /// # }
 /// ```
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "CommandRepr")]
 pub struct Command {
     program: PathBuf,
     #[serde(skip)]
@@ -154,6 +155,151 @@ pub struct Command {
     status_socket_index: Option<usize>,
     wt_force: bool,
     has_worktree: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct CommandRepr {
+    program: PathBuf,
+    #[serde(default)]
+    args: Vec<Arg>,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    env_clear: bool,
+    #[serde(default)]
+    inherit_stdin: bool,
+    #[serde(default)]
+    mode: Mode,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    tools_value: Option<usize>,
+    #[serde(default)]
+    no_tools: bool,
+    #[serde(default)]
+    permission_index: Option<usize>,
+    #[serde(default)]
+    name_index: Option<usize>,
+    #[serde(default)]
+    session_index: Option<usize>,
+    #[serde(default)]
+    status_socket_index: Option<usize>,
+    #[serde(default)]
+    wt_force: bool,
+    #[serde(default)]
+    has_worktree: bool,
+}
+
+impl TryFrom<CommandRepr> for Command {
+    type Error = String;
+
+    fn try_from(repr: CommandRepr) -> std::result::Result<Self, Self::Error> {
+        let mut indexes = Vec::new();
+        if let Some(index) = repr.permission_index {
+            let arg = indexed_arg("permission_index", index, &repr.args)?;
+            if arg.kind != ArgKind::Flag || !is_permission_flag(&arg.text) {
+                return Err(format!(
+                    "permission_index {index} does not point to a permission flag"
+                ));
+            }
+            indexes.push(("permission_index", index));
+        }
+        for (field, index, flag) in [
+            ("name_index", repr.name_index, "--name"),
+            ("session_index", repr.session_index, "--session"),
+            (
+                "status_socket_index",
+                repr.status_socket_index,
+                "--status-socket",
+            ),
+        ] {
+            if let Some(index) = index {
+                require_value_arg(field, index, &repr.args, flag)?;
+                indexes.push((field, index));
+            }
+        }
+        if let Some(index) = repr.tools_value {
+            let arg = require_value_arg("tools_value", index, &repr.args, "--tools")?;
+            if arg.text != OsString::from(repr.tools.join(",")) {
+                return Err(format!(
+                    "tools_value {index} does not match the serialized tools list"
+                ));
+            }
+            indexes.push(("tools_value", index));
+        }
+        for (position, (field, index)) in indexes.iter().enumerate() {
+            if let Some((other, _)) = indexes[position + 1..]
+                .iter()
+                .copied()
+                .find(|(_, other_index)| other_index == index)
+            {
+                return Err(format!(
+                    "{field} and {other} both point to argument {index}"
+                ));
+            }
+        }
+
+        Ok(Self {
+            program: repr.program,
+            binary: None,
+            args: repr.args,
+            cwd: repr.cwd,
+            envs: Vec::new(),
+            env_clear: repr.env_clear,
+            inherit_stdin: repr.inherit_stdin,
+            mode: repr.mode,
+            tools: repr.tools,
+            tools_value: repr.tools_value,
+            no_tools: repr.no_tools,
+            permission_index: repr.permission_index,
+            name_index: repr.name_index,
+            session_index: repr.session_index,
+            status_socket_index: repr.status_socket_index,
+            wt_force: repr.wt_force,
+            has_worktree: repr.has_worktree,
+        })
+    }
+}
+
+fn indexed_arg<'a>(
+    field: &str,
+    index: usize,
+    args: &'a [Arg],
+) -> std::result::Result<&'a Arg, String> {
+    args.get(index).ok_or_else(|| {
+        format!(
+            "{field} {index} is out of bounds for {} arguments",
+            args.len()
+        )
+    })
+}
+
+fn require_value_arg<'a>(
+    field: &str,
+    index: usize,
+    args: &'a [Arg],
+    flag: &str,
+) -> std::result::Result<&'a Arg, String> {
+    let arg = indexed_arg(field, index, args)?;
+    if arg.kind != ArgKind::Value || arg.name.as_deref() != Some(OsStr::new(flag)) {
+        return Err(format!(
+            "{field} {index} does not point to the {flag}=value argument"
+        ));
+    }
+    Ok(arg)
+}
+
+fn is_permission_flag(value: &OsStr) -> bool {
+    [
+        PermissionMode::Restrictive,
+        PermissionMode::ReadOnly,
+        PermissionMode::Guarded,
+        PermissionMode::AcceptAll,
+        PermissionMode::Yolo,
+        PermissionMode::DangerouslySkipPermissions,
+    ]
+    .into_iter()
+    .any(|mode| OsStr::new(mode.flag()) == value)
 }
 
 impl Command {
@@ -363,18 +509,19 @@ impl Command {
     /// Permission modes are single-select: a later call replaces the earlier
     /// flag, so an impossible combination cannot be built.
     pub fn permission(mut self, mode: PermissionMode) -> Self {
-        match self.permission_index {
-            Some(index) => self.args[index].text = OsString::from(mode.flag()),
-            None => {
-                self.args.push(Arg {
-                    text: OsString::from(mode.flag()),
-                    secret: false,
-                    kind: ArgKind::Flag,
-                    name: None,
-                });
-                self.permission_index = Some(self.args.len() - 1);
-            }
+        if let Some(index) = self.permission_index
+            && let Some(arg) = self.args.get_mut(index)
+        {
+            arg.text = OsString::from(mode.flag());
+            return self;
         }
+        self.args.push(Arg {
+            text: OsString::from(mode.flag()),
+            secret: false,
+            kind: ArgKind::Flag,
+            name: None,
+        });
+        self.permission_index = Some(self.args.len() - 1);
         self
     }
 
@@ -500,18 +647,19 @@ impl Command {
     {
         self.tools.extend(tools.into_iter().map(Into::into));
         let joined = self.tools.join(",");
-        match self.tools_value {
-            Some(index) => self.args[index].text = OsString::from(joined),
-            None => {
-                self.args.push(Arg {
-                    text: OsString::from(joined),
-                    secret: false,
-                    kind: ArgKind::Value,
-                    name: Some(OsString::from("--tools")),
-                });
-                self.tools_value = Some(self.args.len() - 1);
-            }
+        if let Some(index) = self.tools_value
+            && let Some(arg) = self.args.get_mut(index)
+        {
+            arg.text = OsString::from(joined);
+            return self;
         }
+        self.args.push(Arg {
+            text: OsString::from(joined),
+            secret: false,
+            kind: ArgKind::Value,
+            name: Some(OsString::from("--tools")),
+        });
+        self.tools_value = Some(self.args.len() - 1);
         self
     }
 
@@ -529,20 +677,22 @@ impl Command {
     /// Single-valued: a later call replaces the earlier name.
     pub fn name(mut self, name: impl AsRef<OsStr>) -> Self {
         let value = name.as_ref().to_os_string();
-        match self.name_index {
-            Some(index) => self.args[index].text = value,
-            None => {
-                self = self.value("--name", value);
-                self.name_index = Some(self.args.len() - 1);
-            }
+        if let Some(index) = self.name_index
+            && let Some(arg) = self.args.get_mut(index)
+        {
+            arg.text = value;
+            return self;
         }
+        self = self.value("--name", value);
+        self.name_index = Some(self.args.len() - 1);
         self
     }
 
     /// The `--name` value currently configured, if any.
     pub fn name_value(&self) -> Option<&OsStr> {
         self.name_index
-            .map(|index| self.args[index].text.as_os_str())
+            .and_then(|index| self.args.get(index))
+            .map(|arg| arg.text.as_os_str())
     }
 
     /// `--session <ID-PREFIX>`.
@@ -550,20 +700,22 @@ impl Command {
     /// Single-valued: a later call replaces the earlier session.
     pub fn session(mut self, id_prefix: impl AsRef<OsStr>) -> Self {
         let value = id_prefix.as_ref().to_os_string();
-        match self.session_index {
-            Some(index) => self.args[index].text = value,
-            None => {
-                self = self.value("--session", value);
-                self.session_index = Some(self.args.len() - 1);
-            }
+        if let Some(index) = self.session_index
+            && let Some(arg) = self.args.get_mut(index)
+        {
+            arg.text = value;
+            return self;
         }
+        self = self.value("--session", value);
+        self.session_index = Some(self.args.len() - 1);
         self
     }
 
     /// The `--session` value currently configured, if any.
     pub fn session_value(&self) -> Option<&OsStr> {
         self.session_index
-            .map(|index| self.args[index].text.as_os_str())
+            .and_then(|index| self.args.get(index))
+            .map(|arg| arg.text.as_os_str())
     }
 
     /// `-c/--continue`.
@@ -620,20 +772,22 @@ impl Command {
     /// already set on the command instead of passing the flag twice.
     pub fn status_socket(mut self, path: impl AsRef<OsStr>) -> Self {
         let value = path.as_ref().to_os_string();
-        match self.status_socket_index {
-            Some(index) => self.args[index].text = value,
-            None => {
-                self = self.value("--status-socket", value);
-                self.status_socket_index = Some(self.args.len() - 1);
-            }
+        if let Some(index) = self.status_socket_index
+            && let Some(arg) = self.args.get_mut(index)
+        {
+            arg.text = value;
+            return self;
         }
+        self = self.value("--status-socket", value);
+        self.status_socket_index = Some(self.args.len() - 1);
         self
     }
 
     /// The `--status-socket` value currently configured, if any.
     pub fn status_socket_value(&self) -> Option<&OsStr> {
         self.status_socket_index
-            .map(|index| self.args[index].text.as_os_str())
+            .and_then(|index| self.args.get(index))
+            .map(|arg| arg.text.as_os_str())
     }
 
     // --- worktrees --------------------------------------------------------
@@ -1355,6 +1509,51 @@ mod tests {
         assert_eq!(back.redacted_argv(), c.redacted_argv());
         assert!(back.extra_env().is_empty());
         assert!(!back.clears_env());
+    }
+
+    #[test]
+    fn command_serde_rejects_invalid_indexes() {
+        let c = cmd()
+            .print()
+            .permission(PermissionMode::ReadOnly)
+            .name("n")
+            .session("s")
+            .status_socket("/tmp/status.sock")
+            .tools(["read"]);
+        let value = serde_json::to_value(&c).unwrap();
+
+        for field in [
+            "permission_index",
+            "name_index",
+            "session_index",
+            "status_socket_index",
+            "tools_value",
+        ] {
+            let mut bad = value.clone();
+            bad[field] = serde_json::json!(999);
+            let err = serde_json::from_value::<Command>(bad).unwrap_err();
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+
+        let mut wrong_kind = value.clone();
+        wrong_kind["name_index"] = value["permission_index"].clone();
+        assert!(serde_json::from_value::<Command>(wrong_kind).is_err());
+
+        let mut wrong_tools = value.clone();
+        wrong_tools["tools"] = serde_json::json!(["write"]);
+        assert!(serde_json::from_value::<Command>(wrong_tools).is_err());
+
+        let mut duplicate = value.clone();
+        duplicate["session_index"] = value["name_index"].clone();
+        assert!(serde_json::from_value::<Command>(duplicate).is_err());
+
+        let back: Command = serde_json::from_value(value).unwrap();
+        assert_eq!(back.name_value(), Some(OsStr::new("n")));
+        assert_eq!(back.session_value(), Some(OsStr::new("s")));
+        assert_eq!(
+            back.status_socket_value(),
+            Some(OsStr::new("/tmp/status.sock"))
+        );
     }
 
     #[test]

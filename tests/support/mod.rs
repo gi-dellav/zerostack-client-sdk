@@ -122,6 +122,24 @@ pub fn real_binary() -> Option<Binary> {
     Some(binary)
 }
 
+/// A stub that writes one uniquely identified session per process.
+///
+/// It sleeps briefly before writing so concurrent runs overlap.
+pub const CONCURRENT_SESSION_STUB: &str = r#"name=""
+prompt=""
+for arg in "$@"; do
+  case "$arg" in
+    --name=*) name="${arg#--name=}";;
+    -*) ;;
+    *) prompt="$arg";;
+  esac
+done
+sleep 0.2
+id="sess-$$"
+mkdir -p "$ZS_DATA_DIR/sessions"
+printf '{"id":"%s","name":"%s","messages":[{"role":"assistant","content":"%s"}]}' "$id" "$name" "$prompt" > "$ZS_DATA_DIR/sessions/$id.json"
+echo "done""#;
+
 /// A `zerostack` command for a stub, isolated from the user's real data dir.
 pub fn isolated_env(
     dir: &Path,

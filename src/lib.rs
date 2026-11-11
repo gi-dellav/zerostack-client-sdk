@@ -36,10 +36,15 @@
 //! `AsyncStatusListener`, `AsyncRun`, `AsyncFleet`, `AsyncConversation`, and
 //! `AsyncSessionStore`.
 //!
+//! [`Binary::install`] runs zerostack's upstream install script (Linux and
+//! macOS) and returns a [`Binary`] pointing at the installed executable.
+//!
 //! The SDK's data types derive `Serialize`/`Deserialize`; session files are
 //! read with serde throughout.
 
 mod error;
+mod path;
+mod session_lock;
 
 #[cfg(feature = "async")]
 pub mod asynchronous;
@@ -56,7 +61,7 @@ pub mod run;
 pub mod sessions;
 pub mod status;
 
-pub use binary::{Binary, Capabilities, ENV_BIN, MIN_ZEROSTACK_VERSION};
+pub use binary::{Binary, Capabilities, ENV_BIN, INSTALL_SCRIPT_URL, MIN_ZEROSTACK_VERSION};
 pub use command::{Command, Mode, PermissionMode, provider_api_key_env};
 pub use conversation::Conversation;
 pub use error::{Error, Result};
