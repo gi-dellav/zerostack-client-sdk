@@ -31,6 +31,28 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
+    fn wait_wakes_up_when_another_thread_notifies() {
+        use std::sync::Arc;
+
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&pair);
+        let notifier = std::thread::spawn(move || {
+            let (mutex, condvar) = &*signal;
+            let mut ready = mutex.lock().unwrap();
+            *ready = true;
+            condvar.notify_one();
+        });
+
+        let (mutex, condvar) = &*pair;
+        let mut ready = lock(mutex);
+        while !*ready {
+            ready = wait(condvar, ready);
+        }
+        assert!(*ready);
+        notifier.join().unwrap();
+    }
+
+    #[test]
     fn poisoned_locks_and_condvars_are_recovered() {
         let mutex = Mutex::new(1);
         let _ = catch_unwind(AssertUnwindSafe(|| {

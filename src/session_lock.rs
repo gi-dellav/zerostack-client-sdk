@@ -138,3 +138,84 @@ fn absolute(path: &Path) -> PathBuf {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn lock_paths_are_stable_and_distinguish_names_and_stores() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+
+        let alpha = lock_path(first_dir.path(), "alpha").unwrap();
+        let same = lock_path(first_dir.path(), "alpha").unwrap();
+        let beta = lock_path(first_dir.path(), "beta").unwrap();
+        let other_store = lock_path(second_dir.path(), "alpha").unwrap();
+
+        assert_eq!(alpha, same);
+        assert_ne!(alpha, beta, "different names need different locks");
+        assert_ne!(
+            alpha, other_store,
+            "the same name in another store needs a different lock"
+        );
+        assert!(
+            alpha.starts_with(std::env::temp_dir()),
+            "{}",
+            alpha.display()
+        );
+    }
+
+    #[test]
+    fn acquiring_the_same_lock_blocks_until_it_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = SessionNameLock::acquire(dir.path(), "job").unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let thread_dir = dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let _lock = SessionNameLock::acquire(&thread_dir, "job").unwrap();
+            sender.send(()).unwrap();
+        });
+
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(150)).is_err(),
+            "a second acquire must wait for the first lock"
+        );
+
+        drop(first);
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the waiter acquires the lock after release");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn different_names_do_not_block_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let _alpha = SessionNameLock::acquire(dir.path(), "alpha").unwrap();
+        let _beta = SessionNameLock::acquire(dir.path(), "beta").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lock_files_and_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = SessionNameLock::acquire(dir.path(), "private").unwrap();
+        let path = lock_path(dir.path(), "private").unwrap();
+
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "{}", path.display());
+
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+}

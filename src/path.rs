@@ -45,6 +45,16 @@ mod tests {
     }
 
     #[test]
+    fn short_temp_root_is_an_existing_directory() {
+        let root = short_temp_root();
+        assert!(root.is_dir(), "{}", root.display());
+        #[cfg(unix)]
+        if Path::new("/tmp").is_dir() {
+            assert_eq!(root, PathBuf::from("/tmp"));
+        }
+    }
+
+    #[test]
     fn rejects_escaping_components() {
         for value in [
             "",

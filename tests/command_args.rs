@@ -207,3 +207,208 @@ fn warnings_flag_no_op_combinations() {
         .sandbox_network(true);
     assert!(cmd.warnings().is_empty(), "{:?}", cmd.warnings());
 }
+
+#[test]
+fn raw_and_secret_arguments_render_and_redact() {
+    let cmd = Command::from_program("/usr/bin/zerostack")
+        .print()
+        .arg("--raw-flag")
+        .secret_arg("hunter2");
+
+    let argv = cmd.argv().unwrap();
+    assert!(argv.iter().any(|arg| arg == "--raw-flag"), "{argv:?}");
+    assert!(argv.iter().any(|arg| arg == "hunter2"), "{argv:?}");
+
+    let redacted = cmd.redacted_argv();
+    assert!(redacted.contains(&"--raw-flag".to_string()), "{redacted:?}");
+    assert!(redacted.contains(&"***".to_string()), "{redacted:?}");
+    assert!(!redacted.iter().any(|arg| arg.contains("hunter2")));
+    assert!(!cmd.redacted_command_line().contains("hunter2"));
+}
+
+#[test]
+fn model_prompt_and_sandbox_options_render_in_argv() {
+    let cmd = Command::from_program("/usr/bin/zerostack")
+        .print()
+        .quick_model("fast")
+        .max_tokens(1024)
+        .max_agent_turns(7)
+        .temperature(0.25)
+        .prompt_mode("custom")
+        .prompts_dir("/prompts-a")
+        .prompts_dir("/prompts-b")
+        .sandbox(true)
+        .sandbox_backend("bwrap")
+        .sandbox_network(false)
+        .sandbox_expose("/data")
+        .sandbox_required()
+        .shell("/bin/bash")
+        .edit_system("hashedit");
+
+    let argv = cmd.redacted_argv();
+    for expected in [
+        "--quick-model=fast",
+        "--max-tokens=1024",
+        "--max-agent-turns=7",
+        "--temperature=0.25",
+        "--load-prompt=custom",
+        "--prompts-dir=/prompts-a",
+        "--prompts-dir=/prompts-b",
+        "--sandbox",
+        "--sandbox-backend=bwrap",
+        "--sandbox-network=false",
+        "--sandbox-expose=/data",
+        "--sandbox-required",
+        "--shell=/bin/bash",
+        "--edit-system=hashedit",
+    ] {
+        assert!(
+            argv.contains(&expected.to_string()),
+            "missing {expected}: {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn worktree_loop_and_logging_flags_render_in_argv() {
+    let cmd = Command::from_program("/usr/bin/zerostack")
+        .print()
+        .worktree("wt")
+        .parallel()
+        .wt_auto_merge()
+        .wt_base_dir("/base")
+        .wt_force()
+        .loop_prompt("iterate")
+        .loop_plan("/plan.md")
+        .loop_max(3)
+        .loop_run("cargo test")
+        .no_color()
+        .no_context_files()
+        .no_hooks()
+        .verbose()
+        .log_file("/var/log/zs.log")
+        .log_level("debug")
+        .resume();
+
+    let argv = cmd.redacted_argv();
+    for expected in [
+        "--worktree=wt",
+        "--parallel",
+        "--wt-auto-merge",
+        "--wt-base-dir=/base",
+        "--wt-force",
+        "--loop-prompt=iterate",
+        "--loop-plan=/plan.md",
+        "--loop-max=3",
+        "--loop-run=cargo test",
+        "--no-color",
+        "--no-context-files",
+        "--no-hooks",
+        "--verbose",
+        "--log-file=/var/log/zs.log",
+        "--log-level=debug",
+        "--resume",
+    ] {
+        assert!(
+            argv.contains(&expected.to_string()),
+            "missing {expected}: {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn status_socket_is_single_valued_and_loop_mode_is_rendered() {
+    let cmd = Command::from_program("/usr/bin/zerostack")
+        .loop_mode()
+        .status_socket("/tmp/first.sock")
+        .status_socket("/tmp/second.sock");
+
+    assert_eq!(cmd.mode_flag(), Mode::Loop);
+    assert_eq!(
+        cmd.status_socket_value(),
+        Some(std::ffi::OsStr::new("/tmp/second.sock"))
+    );
+    let argv = cmd.redacted_argv();
+    assert_eq!(
+        argv.iter()
+            .filter(|arg| arg.starts_with("--status-socket="))
+            .count(),
+        1,
+        "{argv:?}"
+    );
+    assert!(argv.contains(&"--status-socket=/tmp/second.sock".to_string()));
+    assert!(argv.contains(&"--loop".to_string()), "{argv:?}");
+}
+
+#[test]
+fn print_config_and_pure_stdout_render_in_argv() {
+    let cmd = Command::from_program("/usr/bin/zerostack")
+        .print_config()
+        .pure_stdout();
+
+    assert_eq!(cmd.mode_flag(), Mode::PrintConfig);
+    let argv = cmd.redacted_argv();
+    assert!(argv.contains(&"--print-config".to_string()), "{argv:?}");
+    assert!(argv.contains(&"--pure-stdout".to_string()), "{argv:?}");
+}
+
+#[test]
+fn process_environment_and_std_command_are_exposed() {
+    let binary = "/usr/bin/zerostack";
+    let cmd = Command::from_program(binary)
+        .print()
+        .cwd("/tmp")
+        .env_clear()
+        .env("EXTRA", "value")
+        .data_dir("/data")
+        .config_dir("/config")
+        .prompts_env_dir("/prompts")
+        .inherit_stdin();
+
+    assert!(cmd.clears_env());
+    assert_eq!(cmd.working_dir(), Some(std::path::Path::new("/tmp")));
+    assert!(cmd.inherits_stdin());
+    assert!(cmd.has_flag("--print"));
+    assert!(!cmd.has_flag("--loop"));
+    assert_eq!(
+        cmd.extra_env(),
+        &[
+            ("EXTRA".into(), "value".into()),
+            ("ZS_DATA_DIR".into(), "/data".into()),
+            ("ZS_CONFIG_DIR".into(), "/config".into()),
+            ("ZS_PROMPTS_DIR".into(), "/prompts".into()),
+        ]
+    );
+
+    let std_command = cmd.std_command().unwrap();
+    assert_eq!(std_command.get_program(), binary);
+    assert!(
+        std_command.get_args().any(|arg| arg == "--print"),
+        "{:?}",
+        std_command.get_args().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn unknown_providers_leave_the_command_unchanged() {
+    let cmd = Command::from_program("/usr/bin/zerostack")
+        .print()
+        .api_key_for_provider("not-a-provider", "sk-secret")
+        .api_key_from_env("not-a-provider");
+
+    assert!(cmd.extra_env().is_empty());
+    assert!(
+        !cmd.redacted_argv()
+            .iter()
+            .any(|arg| arg.contains("sk-secret"))
+    );
+    assert_eq!(
+        Command::from_program("/usr/bin/zerostack")
+            .print()
+            .sandbox(false)
+            .redacted_argv(),
+        Command::from_program("/usr/bin/zerostack")
+            .print()
+            .redacted_argv()
+    );
+}

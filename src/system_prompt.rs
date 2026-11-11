@@ -197,6 +197,17 @@ mod tests {
     }
 
     #[test]
+    fn display_and_as_str_use_the_prompt_id() {
+        assert_eq!(SystemPrompt::Plan.as_str(), "plan");
+        assert_eq!(SystemPrompt::Generic("mine".into()).as_str(), "mine");
+        assert_eq!(
+            format!("{}", SystemPrompt::ReviewSecurity),
+            "review-security"
+        );
+        assert_eq!(format!("{}", SystemPrompt::Generic("mine".into())), "mine");
+    }
+
+    #[test]
     fn serde_uses_the_prompt_id() {
         assert_eq!(
             serde_json::to_string(&SystemPrompt::Code).unwrap(),
