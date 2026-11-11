@@ -81,6 +81,7 @@ pub mod r#loop;
 pub mod run;
 pub mod sessions;
 pub mod status;
+pub mod system_prompt;
 
 pub use agent::{
     AGENT_CHECKPOINT_VERSION, Agent, AgentCheckpoint, AgentCheckpointStatus, AgentCheckpoints,
@@ -104,6 +105,7 @@ pub use sessions::{
     SessionMessageRecord, SessionRecord, SessionStore, ToolRecord,
 };
 pub use status::{InstanceState, Signal, StatusListener, apply};
+pub use system_prompt::SystemPrompt;
 
 #[cfg(feature = "async")]
 pub use asynchronous::{

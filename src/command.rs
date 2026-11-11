@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
-use crate::{Binary, Capabilities, Error, Result, SessionRecord};
+use crate::{Binary, Capabilities, Error, Result, SessionRecord, SystemPrompt};
 
 /// How zerostack runs. Only one mode may be selected; setting a mode replaces
 /// the previous one, so an impossible combination cannot be built.
@@ -361,7 +361,11 @@ impl Command {
 
     // --- generic escape hatches -------------------------------------------
 
-    /// Append one raw argument.
+    /// Append one raw argument, exactly as written.
+    ///
+    /// An escape hatch for flags this builder does not model yet. The value is
+    /// emitted as a flag token (no `=` joining) and is not redacted. Prefer a
+    /// typed method so validation and feature preflight can see the flag.
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
         self.args.push(Arg {
             text: arg.into(),
@@ -373,6 +377,11 @@ impl Command {
     }
 
     /// Append one raw argument whose value must never be logged.
+    ///
+    /// Like [`Command::arg`], but the token is replaced by `***` in
+    /// [`Command::redacted_argv`], `Debug`, and `Display`. It still reaches the
+    /// child process unchanged, so prefer an environment variable
+    /// ([`Command::api_key_env`]) when the value is a credential.
     pub fn secret_arg(mut self, arg: impl Into<OsString>) -> Self {
         self.args.push(Arg {
             text: arg.into(),
@@ -413,23 +422,38 @@ impl Command {
 
     // --- run mode ---------------------------------------------------------
 
-    /// Select the run mode (`-p`, `--loop`, or the interactive default).
+    /// Select the run mode.
+    ///
+    /// Modes are single-select: a later call replaces the earlier one. The
+    /// default is [`Mode::Interactive`], which [`Command::validate`] rejects
+    /// because the SDK has no terminal; always select [`Mode::Print`] or
+    /// [`Mode::Loop`] before spawning.
     pub fn mode(mut self, mode: Mode) -> Self {
         self.mode = mode;
         self
     }
 
-    /// `-p/--print`.
+    /// Run one prompt and print the response (`-p/--print`).
+    ///
+    /// This is the mode [`Run`](crate::Run) drives. Stdout carries only the
+    /// response text unless [`Command::pure_stdout`] is enabled.
     pub fn print(self) -> Self {
         self.mode(Mode::Print)
     }
 
-    /// `--loop`.
+    /// Run the headless iteration loop (`--loop`).
+    ///
+    /// Pair with [`Command::loop_prompt`], [`Command::loop_max`], and
+    /// [`Command::loop_run`]. Requires the `loop` Cargo feature in the
+    /// zerostack binary; [`Command::check`] reports it up front.
     pub fn loop_mode(self) -> Self {
         self.mode(Mode::Loop)
     }
 
-    /// `--print-config`: print the resolved configuration and exit.
+    /// Print the resolved configuration and exit (`--print-config`).
+    ///
+    /// Useful to inspect which provider, model, prompt, and flags zerostack
+    /// would use without starting a model call.
     pub fn print_config(self) -> Self {
         self.mode(Mode::PrintConfig)
     }
@@ -437,12 +461,14 @@ impl Command {
     /// `--pure-stdout`: with `-p`, also dump tool calls/results to stdout.
     ///
     /// Off by default: `-p` alone leaves stdout holding only the response
-    /// text. With this flag stdout becomes a human-facing transcript.
+    /// text, which is what [`Run`](crate::Run) parses. Enable it only when a
+    /// human will read the transcript; it makes stdout unsuitable for
+    /// machine parsing.
     pub fn pure_stdout(self) -> Self {
         self.flag("--pure-stdout")
     }
 
-    /// Positional `[MESSAGE]...` argument.
+    /// Append a positional `[MESSAGE]...` prompt.
     ///
     /// One argument per call. zerostack joins them with single spaces, so
     /// passing a multi-word prompt as one argument round-trips unchanged.
@@ -461,17 +487,27 @@ impl Command {
 
     // --- model / provider -------------------------------------------------
 
-    /// `--provider`.
+    /// Select the provider (`--provider`).
+    ///
+    /// Names a provider known to zerostack or one defined under
+    /// `[custom_providers]` in its config. Falls back to zerostack's own
+    /// resolution (config, then `ZS_PROVIDER`) when not set.
     pub fn provider(self, provider: impl AsRef<OsStr>) -> Self {
         self.value("--provider", provider.as_ref().to_os_string())
     }
 
-    /// `--model`.
+    /// Select the model by name (`--model`).
+    ///
+    /// The name is provider-specific. Falls back to zerostack's own resolution
+    /// (config, then `ZS_MODEL`) when not set.
     pub fn model(self, model: impl AsRef<OsStr>) -> Self {
         self.value("--model", model.as_ref().to_os_string())
     }
 
-    /// `--quick-model`.
+    /// Use a named quick model from zerostack's config (`--quick-model`).
+    ///
+    /// A quick model bundles a provider, model, and optional token costs, and
+    /// therefore overrides [`Command::provider`] and [`Command::model`].
     pub fn quick_model(self, model: impl AsRef<OsStr>) -> Self {
         self.value("--quick-model", model.as_ref().to_os_string())
     }
@@ -485,29 +521,74 @@ impl Command {
         self.secret_value("--api-key", key.as_ref().to_os_string())
     }
 
-    /// `--max-tokens`.
+    /// Cap the tokens in one model response (`--max-tokens`).
+    ///
+    /// This is a per-response limit, not a budget for the whole run.
     pub fn max_tokens(self, tokens: u64) -> Self {
         self.value("--max-tokens", tokens.to_string())
     }
 
-    /// `--max-agent-turns`.
+    /// Cap the number of agent turns per prompt (`--max-agent-turns`).
+    ///
+    /// A turn is one model response plus any tool calls it requests, so this
+    /// bounds how much tool use one run can perform.
     pub fn max_agent_turns(self, turns: usize) -> Self {
         self.value("--max-agent-turns", turns.to_string())
     }
 
-    /// `--temperature`.
+    /// Set the model sampling temperature (`--temperature`).
+    ///
+    /// zerostack documents the useful range as `0.0` to `2.0`; lower values
+    /// are more deterministic.
     pub fn temperature(self, temperature: f64) -> Self {
         self.value("--temperature", temperature.to_string())
     }
 
     // --- prompts ----------------------------------------------------------
 
-    /// `--load-prompt <NAME>` (same as `/prompt`).
+    /// Select the system prompt by ID (`--load-prompt <ID>`).
+    ///
+    /// A zerostack prompt is an ID, not prompt text: the ID names a `.md` file
+    /// whose contents become the system prompt for the run, exactly as
+    /// `/prompt <ID>` does in the interactive TUI. The file is resolved by ID
+    /// through a precedence chain, highest last: the prompts compiled into the
+    /// binary, the global data-dir `prompts/`, the project's `data/prompts/`,
+    /// `.zerostack/prompts/`, then each [`Command::prompts_dir`] directory
+    /// (also seeded from `ZS_PROMPTS_DIR`). A later directory wins for a
+    /// same-named prompt, so a user file can override a shipped one.
+    ///
+    /// The IDs shipped with zerostack are listed by [`SystemPrompt`] (for
+    /// example [`SystemPrompt::Code`], the default, [`SystemPrompt::Ask`], and
+    /// [`SystemPrompt::Plan`]); use [`SystemPrompt::Generic`] for any other
+    /// file, such as a project-local prompt. An ID that matches no file makes
+    /// zerostack exit with `unknown prompt` and a list of the available IDs, so
+    /// a typo fails before any model call.
+    ///
+    /// This is the typed form of [`Command::prompt_mode`]. The selected
+    /// prompt's `%%mode=...` directive can also change the permission mode for
+    /// the run.
+    pub fn system_prompt(self, prompt: SystemPrompt) -> Self {
+        self.prompt_mode(prompt.id())
+    }
+
+    /// Load a prompt by raw ID (`--load-prompt <ID>`).
+    ///
+    /// Prefer [`Command::system_prompt`], which spells every shipped ID as a
+    /// [`SystemPrompt`] variant. This method accepts any ID, including
+    /// user-defined prompt files; an unknown ID is rejected by zerostack at
+    /// startup. See [`Command::system_prompt`] for how IDs are resolved to
+    /// `.md` files.
     pub fn prompt_mode(self, name: impl AsRef<OsStr>) -> Self {
         self.value("--load-prompt", name.as_ref().to_os_string())
     }
 
-    /// `--prompts-dir <PATH>`, repeatable.
+    /// Add a prompts directory (`--prompts-dir <PATH>`), repeatable.
+    ///
+    /// Each `.md` file in the directory becomes a prompt whose ID is the file
+    /// stem. These directories have the highest precedence: a later call
+    /// shadows an earlier one and every built-in directory, so this is how a
+    /// driver supplies project-specific prompts. Missing directories only
+    /// produce a warning and are skipped.
     pub fn prompts_dir(self, dir: impl AsRef<OsStr>) -> Self {
         self.value("--prompts-dir", dir.as_ref().to_os_string())
     }
@@ -535,7 +616,12 @@ impl Command {
         self
     }
 
-    /// `--sandbox`.
+    /// Enable the sandbox when `enabled` is true (`--sandbox`).
+    ///
+    /// The sandbox confines filesystem and network access according to the
+    /// remaining `sandbox_*` options. Passing `false` leaves the command
+    /// unchanged rather than adding a disabling flag, matching zerostack's
+    /// opt-in default.
     pub fn sandbox(self, enabled: bool) -> Self {
         if enabled {
             self.flag("--sandbox")
@@ -544,17 +630,28 @@ impl Command {
         }
     }
 
-    /// `--sandbox-backend <bwrap|zerobox>`.
+    /// Choose the sandbox implementation (`--sandbox-backend`).
+    ///
+    /// Supported values are `bwrap` (bubblewrap) and `zerobox`. Only
+    /// meaningful together with [`Command::sandbox`] or
+    /// [`Command::sandbox_required`].
     pub fn sandbox_backend(self, backend: impl AsRef<OsStr>) -> Self {
         self.value("--sandbox-backend", backend.as_ref().to_os_string())
     }
 
-    /// `--sandbox-required` (implies `--sandbox`).
+    /// Require the sandbox, failing if it cannot start (`--sandbox-required`).
+    ///
+    /// Implies [`Command::sandbox`]. Use this instead of the plain flag when a
+    /// silently unsandboxed run would be unsafe.
     pub fn sandbox_required(self) -> Self {
         self.flag("--sandbox-required")
     }
 
-    /// `--sandbox-network[=true|false]`.
+    /// Allow or deny network access inside the sandbox
+    /// (`--sandbox-network[=true|false]`).
+    ///
+    /// The flag has no effect without [`Command::sandbox`] or
+    /// [`Command::sandbox_required`]; [`Command::warnings`] reports that.
     pub fn sandbox_network(self, enabled: bool) -> Self {
         // The flag takes an optional value; the `=value` form is the only one
         // that can express `false`.
@@ -565,24 +662,32 @@ impl Command {
         })
     }
 
-    /// `--sandbox-expose <PATH>`, repeatable.
+    /// Expose an extra host path inside the sandbox
+    /// (`--sandbox-expose <PATH>`), repeatable.
     pub fn sandbox_expose(self, path: impl AsRef<OsStr>) -> Self {
         self.value("--sandbox-expose", path.as_ref().to_os_string())
     }
 
-    /// `--shell`.
+    /// Override the shell used by the bash tool (`--shell`).
     pub fn shell(self, shell: impl AsRef<OsStr>) -> Self {
         self.value("--shell", shell.as_ref().to_os_string())
     }
 
-    /// `--edit-system <similarity|hashedit>`.
+    /// Choose the edit tool's matching strategy (`--edit-system`).
+    ///
+    /// Supported values are `similarity` (SEARCH/REPLACE blocks) and
+    /// `hashedit` (content-addressed line edits).
     pub fn edit_system(self, system: impl AsRef<OsStr>) -> Self {
         self.value("--edit-system", system.as_ref().to_os_string())
     }
 
     // --- MCP / integrations ----------------------------------------------
 
-    /// `--custom-mcp <NAME=COMMAND ...>`, repeatable.
+    /// Add a stdio MCP server (`--custom-mcp <NAME=COMMAND ...>`), repeatable.
+    ///
+    /// `name` becomes the tool namespace (`mcp__<name>__<tool>`); `command` is
+    /// the full command line that starts the server. CLI servers override a
+    /// same-named server from config. Requires the `mcp` Cargo feature.
     pub fn custom_mcp(self, name: impl AsRef<OsStr>, command: impl AsRef<OsStr>) -> Self {
         let mut joined = name.as_ref().to_os_string();
         joined.push("=");
@@ -590,7 +695,10 @@ impl Command {
         self.value("--custom-mcp", joined)
     }
 
-    /// `--custom-mcp-http <NAME=URL>`, repeatable.
+    /// Add an HTTP MCP server (`--custom-mcp-http <NAME=URL>`), repeatable.
+    ///
+    /// CLI servers override a same-named server from config. Requires the
+    /// `mcp` Cargo feature.
     pub fn custom_mcp_http(self, name: impl AsRef<OsStr>, url: impl AsRef<OsStr>) -> Self {
         let mut joined = name.as_ref().to_os_string();
         joined.push("=");
@@ -598,29 +706,37 @@ impl Command {
         self.value("--custom-mcp-http", joined)
     }
 
-    /// `--disable-lazygit`.
+    /// Disable the Ctrl+H lazygit shortcut (`--disable-lazygit`).
+    ///
+    /// Only affects the interactive TUI; harmless in headless modes.
     pub fn disable_lazygit(self) -> Self {
         self.flag("--disable-lazygit")
     }
 
     // --- advisor ----------------------------------------------------------
 
-    /// `--advisor`: enable the advisor tool.
+    /// Enable the advisor tool (`--advisor`).
+    ///
+    /// The advisor consults a second model for review or a second opinion.
+    /// Requires the `advisor` Cargo feature.
     pub fn advisor(self) -> Self {
         self.flag("--advisor")
     }
 
-    /// `--advisor-model <MODEL>`.
+    /// Select the advisor's model (`--advisor-model <MODEL>`).
+    ///
+    /// Only meaningful together with [`Command::advisor`].
     pub fn advisor_model(self, model: impl AsRef<OsStr>) -> Self {
         self.value("--advisor-model", model.as_ref().to_os_string())
     }
 
-    /// `--advisor-max-uses <N>`.
+    /// Cap how many times the advisor may be consulted (`--advisor-max-uses`).
     pub fn advisor_max_uses(self, uses: usize) -> Self {
         self.value("--advisor-max-uses", uses.to_string())
     }
 
-    /// `--advisor-human-handoff[=true|false]`.
+    /// Allow or forbid handing off from the advisor to a human
+    /// (`--advisor-human-handoff[=true|false]`).
     pub fn advisor_human_handoff(self, enabled: bool) -> Self {
         self.flag(if enabled {
             "--advisor-human-handoff=true"
@@ -629,27 +745,38 @@ impl Command {
         })
     }
 
-    /// `--advisor-kilobytes-limit <N>`.
+    /// Cap the advisor conversation size in kilobytes
+    /// (`--advisor-kilobytes-limit`).
     pub fn advisor_kilobytes_limit(self, kilobytes: u32) -> Self {
         self.value("--advisor-kilobytes-limit", kilobytes.to_string())
     }
 
     // --- hooks ------------------------------------------------------------
 
-    /// `--hooks-test <TOOL>`: dry-run PreToolUse hooks for `tool` and exit.
+    /// Dry-run the `PreToolUse` hooks for one tool and exit (`--hooks-test`).
+    ///
+    /// Prints what the hooks would do instead of invoking the tool. Pair with
+    /// [`Command::hooks_test_input`] to supply the tool input. Requires the
+    /// `hooks` Cargo feature.
     pub fn hooks_test(self, tool: impl AsRef<OsStr>) -> Self {
         self.value("--hooks-test", tool.as_ref().to_os_string())
     }
 
-    /// `--hooks-test-input <JSON>`: tool input for [`Command::hooks_test`].
+    /// Supply the JSON tool input for [`Command::hooks_test`].
     pub fn hooks_test_input(self, json: impl AsRef<OsStr>) -> Self {
         self.value("--hooks-test-input", json.as_ref().to_os_string())
     }
 
     // --- tools ------------------------------------------------------------
 
-    /// `-t/--tools a,b,c`. Repeat calls extend the list; the flag is emitted
-    /// once with everything joined.
+    /// Allowlist tools by name (`-t/--tools a,b,c`), repeatable.
+    ///
+    /// Repeat calls extend the list; the flag is emitted once with everything
+    /// joined. An empty list means all tools. Core names include `read`,
+    /// `write`, `edit`, `bash`, `grep`, `find_files`, `list_dir`, and
+    /// `todo_write`; feature-gated tools such as `task`, `advisor`, and
+    /// `mcp__<server>__<tool>` are also accepted. Unknown names are reported
+    /// and ignored by zerostack. Mutually exclusive with [`Command::no_tools`].
     pub fn tools<I, S>(mut self, tools: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -673,7 +800,10 @@ impl Command {
         self
     }
 
-    /// `--no-tools`.
+    /// Disable every tool (`--no-tools`).
+    ///
+    /// Overrides [`Command::tools`]; combining the two fails
+    /// [`Command::validate`].
     pub fn no_tools(mut self) -> Self {
         self.no_tools = true;
         self.flag("--no-tools")
@@ -681,8 +811,11 @@ impl Command {
 
     // --- sessions ---------------------------------------------------------
 
-    /// `--name <NAME>`: the SDK uses this to correlate an instance with its
-    /// on-disk session file.
+    /// Name the session (`--name <NAME>`).
+    ///
+    /// The SDK uses this to correlate an instance with its on-disk session
+    /// file. Names need not be unique across runs, but a unique name makes
+    /// lookup unambiguous.
     ///
     /// Single-valued: a later call replaces the earlier name.
     pub fn name(mut self, name: impl AsRef<OsStr>) -> Self {
@@ -705,7 +838,7 @@ impl Command {
             .map(|arg| arg.text.as_os_str())
     }
 
-    /// `--session <ID-PREFIX>`.
+    /// Load an existing session by ID prefix or name (`--session`).
     ///
     /// Single-valued: a later call replaces the earlier session. Setting an
     /// explicit session also drops `--continue`, because the two select
@@ -757,54 +890,80 @@ impl Command {
         self.session(&session.id)
     }
 
-    /// `-c/--continue`.
+    /// Continue the most recently updated session (`-c/--continue`).
+    ///
+    /// Mutually exclusive with [`Command::session`]; setting a session drops
+    /// this flag.
     pub fn continue_last(self) -> Self {
         self.flag("--continue")
     }
 
-    /// `-r/--resume` (lists recent sessions and exits).
+    /// List recent sessions and exit (`-r/--resume`).
+    ///
+    /// This is not a continuation flag: it prints the session picker/list
+    /// rather than resuming a session.
     pub fn resume(self) -> Self {
         self.flag("--resume")
     }
 
-    /// `--no-session`: ephemeral, nothing is written to disk.
+    /// Run without writing a session file (`--no-session`).
+    ///
+    /// The run is ephemeral and cannot be continued. [`Agent`](crate::Agent)
+    /// checkpoints require sessions, so the agent API rejects this flag unless
+    /// [`Agent::without_checkpoints`](crate::Agent::without_checkpoints) is
+    /// used.
     pub fn no_session(self) -> Self {
         self.flag("--no-session")
     }
 
     // --- output / logging -------------------------------------------------
 
-    /// `--no-color`.
+    /// Disable colored output (`--no-color`).
+    ///
+    /// Useful when capturing output for logs or tests.
     pub fn no_color(self) -> Self {
         self.flag("--no-color")
     }
 
-    /// `-n/--no-context-files`.
+    /// Skip context files such as `AGENTS.md` (`-n/--no-context-files`).
+    ///
+    /// The system prompt is still loaded; only project context discovery is
+    /// disabled.
     pub fn no_context_files(self) -> Self {
         self.flag("--no-context-files")
     }
 
-    /// `--no-hooks`.
+    /// Skip hooks for this run (`--no-hooks`).
+    ///
+    /// Requires the `hooks` Cargo feature to be present in the binary even
+    /// though it disables them, because the flag itself is feature-gated.
     pub fn no_hooks(self) -> Self {
         self.flag("--no-hooks")
     }
 
-    /// `-v/--verbose`.
+    /// Increase log verbosity (`-v/--verbose`).
     pub fn verbose(self) -> Self {
         self.flag("--verbose")
     }
 
-    /// `--log-file <PATH>`.
+    /// Write logs to a file (`--log-file <PATH>`).
     pub fn log_file(self, path: impl AsRef<OsStr>) -> Self {
         self.value("--log-file", path.as_ref().to_os_string())
     }
 
-    /// `--log-level <LEVEL>`.
+    /// Set the log filter level (`--log-level <LEVEL>`).
+    ///
+    /// Accepts the usual tracing levels, such as `error`, `warn`, `info`,
+    /// `debug`, and `trace`.
     pub fn log_level(self, level: impl AsRef<OsStr>) -> Self {
         self.value("--log-level", level.as_ref().to_os_string())
     }
 
-    /// `--status-socket <PATH>`: run-state signals for external observers.
+    /// Emit run-state signals on a Unix socket (`--status-socket <PATH>`).
+    ///
+    /// External observers, including [`Instance`](crate::Instance), read JSON
+    /// state changes from the socket. Requires the `status-signals` Cargo
+    /// feature.
     ///
     /// Single-valued: a later call replaces the earlier path, so a listener
     /// configured through [`SpawnOptions`](crate::SpawnOptions) overrides one
@@ -831,29 +990,42 @@ impl Command {
 
     // --- worktrees --------------------------------------------------------
 
-    /// `--worktree <NAME>`.
+    /// Run in a named git worktree (`--worktree <NAME>`).
+    ///
+    /// Requires the `git-worktree` Cargo feature and a git repository. Pair
+    /// with [`Command::wt_force`] to replace an existing worktree.
     pub fn worktree(mut self, name: impl AsRef<OsStr>) -> Self {
         self.has_worktree = true;
         self.value("--worktree", name.as_ref().to_os_string())
     }
 
-    /// `--parallel` (timestamped worktree, implies `--wt-auto-merge`).
+    /// Run in a timestamped worktree (`--parallel`).
+    ///
+    /// Implies [`Command::wt_auto_merge`] and is intended for concurrent
+    /// runs. Requires the `git-worktree` Cargo feature.
     pub fn parallel(mut self) -> Self {
         self.has_worktree = true;
         self.flag("--parallel")
     }
 
-    /// `--wt-auto-merge`.
+    /// Merge the worktree back automatically when the run ends
+    /// (`--wt-auto-merge`).
+    ///
+    /// Has no effect without [`Command::worktree`] or [`Command::parallel`];
+    /// [`Command::warnings`] reports that.
     pub fn wt_auto_merge(self) -> Self {
         self.flag("--wt-auto-merge")
     }
 
-    /// `--wt-base-dir <PATH>`.
+    /// Put worktrees under an explicit base directory (`--wt-base-dir <PATH>`).
     pub fn wt_base_dir(self, path: impl AsRef<OsStr>) -> Self {
         self.value("--wt-base-dir", path.as_ref().to_os_string())
     }
 
-    /// `--wt-force`.
+    /// Recreate the worktree even if it already exists (`--wt-force`).
+    ///
+    /// Only valid with [`Command::worktree`] or [`Command::parallel`];
+    /// [`Command::validate`] rejects it on its own.
     pub fn wt_force(mut self) -> Self {
         self.wt_force = true;
         self.flag("--wt-force")
@@ -861,22 +1033,32 @@ impl Command {
 
     // --- loop -------------------------------------------------------------
 
-    /// `--loop-prompt <TEXT>`.
+    /// Set the prompt that drives each loop iteration (`--loop-prompt <TEXT>`).
+    ///
+    /// This is the task text for the loop, separate from the positional
+    /// message and from the system prompt. Requires the `loop` Cargo feature.
     pub fn loop_prompt(self, prompt: impl AsRef<OsStr>) -> Self {
         self.value("--loop-prompt", prompt.as_ref().to_os_string())
     }
 
-    /// `--loop-plan <PATH>`.
+    /// Read the loop iteration prompt from a file (`--loop-plan <PATH>`).
+    ///
+    /// Requires the `loop` Cargo feature.
     pub fn loop_plan(self, path: impl AsRef<OsStr>) -> Self {
         self.value("--loop-plan", path.as_ref().to_os_string())
     }
 
-    /// `--loop-max <N>`.
+    /// Cap the number of loop iterations (`--loop-max <N>`).
+    ///
+    /// Requires the `loop` Cargo feature.
     pub fn loop_max(self, iterations: u32) -> Self {
         self.value("--loop-max", iterations.to_string())
     }
 
-    /// `--loop-run <CMD>`: validation command run after each iteration.
+    /// Run a validation command after each iteration (`--loop-run <CMD>`).
+    ///
+    /// A failing command makes the next iteration address the failure. Requires
+    /// the `loop` Cargo feature.
     pub fn loop_run(self, cmd: impl AsRef<OsStr>) -> Self {
         self.value("--loop-run", cmd.as_ref().to_os_string())
     }
@@ -886,7 +1068,9 @@ impl Command {
     /// Pass an API key through an environment variable instead of argv.
     ///
     /// This is the safe spelling: `--api-key` is visible to other users in
-    /// `ps`/`htop`, while an environment variable is not.
+    /// `ps`/`htop`, while an environment variable is not. `env_var` should be
+    /// the variable the selected provider reads (see
+    /// [`provider_api_key_env`]).
     pub fn api_key_env(self, env_var: impl Into<OsString>, key: impl AsRef<OsStr>) -> Self {
         self.env(env_var, key.as_ref().to_os_string())
     }
@@ -904,6 +1088,9 @@ impl Command {
 
     /// Copy the provider's API key from the SDK process environment into the
     /// child's environment, when the variable is set.
+    ///
+    /// Convenient for local tools that already authenticate through the
+    /// environment. Does nothing for an unknown provider or an unset variable.
     pub fn api_key_from_env(self, provider: impl AsRef<str>) -> Self {
         match provider_api_key_env(provider.as_ref()) {
             Some(var) => match std::env::var_os(var) {
@@ -916,40 +1103,62 @@ impl Command {
 
     // --- process environment ---------------------------------------------
 
-    /// Working directory for the child process.
+    /// Set the child process's working directory.
+    ///
+    /// This is also where zerostack looks for `.zerostack/prompts/`,
+    /// `AGENTS.md`, and its git worktree. Defaults to the SDK process's
+    /// current directory.
     pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cwd = Some(dir.into());
         self
     }
 
     /// Set one environment variable for the child.
+    ///
+    /// Repeatable; a later call wins for the same key. Variables are added on
+    /// top of the inherited environment unless [`Command::env_clear`] is used.
     pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.envs.push((key.into(), value.into()));
         self
     }
 
-    /// Start from an empty environment. Pairs with explicit [`Command::env`] calls.
+    /// Start the child from an empty environment (`env_clear`).
+    ///
+    /// Pairs with explicit [`Command::env`] calls, which must then supply
+    /// everything the child needs (provider key, `HOME`, and so on).
     pub fn env_clear(mut self) -> Self {
         self.env_clear = true;
         self
     }
 
-    /// `ZS_DATA_DIR` for the child: session files, tool outputs, logs.
+    /// Set `ZS_DATA_DIR` for the child: session files, tool outputs, and logs.
+    ///
+    /// The SDK also reads this variable to find the session store that
+    /// corresponds to the child.
     pub fn data_dir(self, dir: impl AsRef<OsStr>) -> Self {
         self.env("ZS_DATA_DIR", dir.as_ref().to_os_string())
     }
 
-    /// `ZS_CONFIG_DIR` for the child.
+    /// Set `ZS_CONFIG_DIR` for the child.
+    ///
+    /// Overrides where zerostack reads its configuration file.
     pub fn config_dir(self, dir: impl AsRef<OsStr>) -> Self {
         self.env("ZS_CONFIG_DIR", dir.as_ref().to_os_string())
     }
 
-    /// `HOME` for the child.
+    /// Set `HOME` for the child.
+    ///
+    /// Useful to isolate global state (prompts, themes, credentials) during
+    /// tests.
     pub fn home(self, dir: impl AsRef<OsStr>) -> Self {
         self.env("HOME", dir.as_ref().to_os_string())
     }
 
-    /// `ZS_PROMPTS_DIR` for the child.
+    /// Set `ZS_PROMPTS_DIR` for the child.
+    ///
+    /// The value is a `:`-separated list of extra prompt directories, applied
+    /// after any [`Command::prompts_dir`] flags with the same precedence
+    /// rules.
     pub fn prompts_env_dir(self, dir: impl AsRef<OsStr>) -> Self {
         self.env("ZS_PROMPTS_DIR", dir.as_ref().to_os_string())
     }
@@ -1419,6 +1628,23 @@ mod tests {
             c.redacted_argv(),
             ["/usr/bin/zerostack", "--print", "--tools=read,write,bash",]
         );
+    }
+
+    #[test]
+    fn system_prompt_builder_uses_prompt_ids() {
+        for (prompt, id) in [
+            (SystemPrompt::Code, "code"),
+            (SystemPrompt::Ask, "ask"),
+            (SystemPrompt::Plan, "plan"),
+            (SystemPrompt::ReviewSecurity, "review-security"),
+            (SystemPrompt::Generic("mine".into()), "mine"),
+        ] {
+            let c = cmd().print().system_prompt(prompt);
+            assert!(
+                c.redacted_argv().contains(&format!("--load-prompt={id}")),
+                "{id}"
+            );
+        }
     }
 
     #[test]

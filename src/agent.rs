@@ -23,7 +23,7 @@ use crate::r#loop::{Loop, LoopAttempt, LoopOutcome};
 use crate::sessions::{data_dir, data_dir_for_command};
 use crate::{
     Command, Error, Fleet, InstanceId, Result, Run, RunOptions, SessionOutput, SessionRecord,
-    SessionStore,
+    SessionStore, SystemPrompt,
 };
 
 /// Current on-disk checkpoint schema.
@@ -456,6 +456,27 @@ impl Agent {
     /// Give the agent a name for checkpoint lookup and history.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    /// Select the system prompt by ID for every run of this agent.
+    ///
+    /// A zerostack prompt is an ID, not prompt text: the ID names a `.md` file
+    /// whose contents become the system prompt. The ID is resolved through the
+    /// prompt precedence chain (compiled-in prompts, the global data dir,
+    /// `data/prompts/`, `.zerostack/prompts/`, then any
+    /// [`Command::prompts_dir`] directory), with a later directory winning for
+    /// a same-named prompt.
+    ///
+    /// [`SystemPrompt`] lists every prompt shipped with zerostack;
+    /// [`SystemPrompt::Generic`] carries any other ID, including a user-defined
+    /// file. An unknown ID makes zerostack exit with `unknown prompt` before
+    /// calling the model.
+    ///
+    /// This delegates to [`Command::system_prompt`] on the agent's base
+    /// command, so it replaces any prompt selected earlier.
+    pub fn with_system_prompt(mut self, prompt: SystemPrompt) -> Self {
+        self.command = self.command.clone().system_prompt(prompt);
         self
     }
 
@@ -919,6 +940,26 @@ mod tests {
         assert_eq!(agent_key("a/b"), agent_key("a/b"));
         assert_ne!(agent_key("a/b"), agent_key("a\\b"));
         assert!(crate::path::is_safe_component(&agent_key("a/b")));
+    }
+
+    #[test]
+    fn with_system_prompt_selects_the_command_prompt() {
+        let agent = Agent::new(&Command::from_program("/usr/bin/zerostack"))
+            .with_system_prompt(SystemPrompt::Ask);
+        assert!(
+            agent
+                .command()
+                .redacted_argv()
+                .contains(&"--load-prompt=ask".to_string())
+        );
+
+        let agent = agent.with_system_prompt(SystemPrompt::Generic("mine".into()));
+        assert!(
+            agent
+                .command()
+                .redacted_argv()
+                .contains(&"--load-prompt=mine".to_string())
+        );
     }
 
     #[test]
