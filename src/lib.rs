@@ -83,32 +83,15 @@ pub mod sessions;
 pub mod status;
 pub mod system_prompt;
 
-pub use agent::{
-    AGENT_CHECKPOINT_VERSION, Agent, AgentCheckpoint, AgentCheckpointStatus, AgentCheckpoints,
-    AgentOutput, Usage,
-};
-pub use binary::{Binary, Capabilities, ENV_BIN, INSTALL_SCRIPT_URL, MIN_ZEROSTACK_VERSION};
-pub use command::{Command, Mode, PermissionMode, provider_api_key_env};
+pub use agent::Agent;
+pub use binary::Binary;
+pub use command::{Command, Mode, PermissionMode};
 pub use conversation::Conversation;
 pub use error::{Error, Result};
-pub use fleet::{Fleet, FleetOptions, InstanceSnapshot};
-pub use instance::{
-    Capture, ExitStatus, Instance, InstanceId, Output, OutputEvent, OutputObserver, SpawnOptions,
-    Stream,
-};
-pub use r#loop::{Loop, LoopAttempt, LoopFailure, LoopOptions, LoopOutcome};
-pub use run::{
-    DEFAULT_SESSION_TIMEOUT, DEFAULT_TIMEOUT, PrintOutput, Run, RunOptions, SessionOutput,
-};
-pub use sessions::{
-    CompactionRecord, MessageRole, PermissionAllowEntry, PromptRef, PromptSource,
-    SessionMessageRecord, SessionRecord, SessionStore, ToolRecord,
-};
-pub use status::{InstanceState, Signal, StatusListener, apply};
+pub use fleet::Fleet;
+pub use r#loop::Loop;
+pub use run::{Run, RunOptions, SessionOutput};
 pub use system_prompt::SystemPrompt;
 
 #[cfg(feature = "async")]
-pub use asynchronous::{
-    AsyncAgent, AsyncConversation, AsyncFleet, AsyncInstance, AsyncLoop, AsyncRun,
-    AsyncSessionStore, AsyncStatusListener,
-};
+pub use asynchronous::{AsyncAgent, AsyncConversation, AsyncFleet, AsyncLoop, AsyncRun};
