@@ -4,6 +4,7 @@ use std::time::Duration;
 
 /// Everything that can go wrong while driving a `zerostack` process.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// No `zerostack` executable was found (neither `ZS_BIN` nor `PATH`).
     #[error("zerostack binary not found: set ZS_BIN or put `zerostack` on PATH")]

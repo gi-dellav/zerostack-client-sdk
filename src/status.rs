@@ -10,6 +10,7 @@ use std::fmt;
 /// One status line emitted by zerostack.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Signal {
     /// A turn began.
     Start,
@@ -71,6 +72,7 @@ impl fmt::Display for Signal {
 /// What an instance is doing, as far as its status signals say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum InstanceState {
     /// Spawned, no signal yet.
     Starting,
@@ -131,6 +133,7 @@ mod unix {
     use std::time::{Duration, Instant};
 
     use super::{InstanceState, Signal, apply};
+    use crate::sync::{lock, wait, wait_timeout};
     use crate::{Error, Result};
 
     /// Per-subscriber queue bound. `dispatch` never blocks: a slow subscriber
@@ -171,6 +174,9 @@ mod unix {
         /// existing parent is left untouched (it may be a shared directory
         /// such as `/tmp`). The socket file itself is restricted to the owner,
         /// since connecting to it exposes the agent's activity timeline.
+        ///
+        /// Paths longer than the platform's `sockaddr_un::sun_path` limit are
+        /// rejected with [`Error::InvalidArgs`] before anything is created.
         pub fn bind(path: impl Into<PathBuf>) -> Result<Self> {
             let path = path.into();
             let (listener, identity) = crate::socket::bind_listener(&path)?;
@@ -209,7 +215,7 @@ mod unix {
 
         /// Latest run state.
         pub fn state(&self) -> InstanceState {
-            *self.inner.state.lock().unwrap()
+            *lock(&self.inner.state)
         }
 
         /// Wait until the state becomes `target`, or `timeout` elapses.
@@ -222,7 +228,7 @@ mod unix {
             timeout: Option<Duration>,
         ) -> Result<InstanceState> {
             let deadline = timeout.map(|t| Instant::now() + t);
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = lock(&self.inner.state);
             loop {
                 if *state == target {
                     return Ok(*state);
@@ -233,15 +239,11 @@ mod unix {
                         if now >= deadline {
                             return Err(Error::Timeout(timeout.unwrap_or_default()));
                         }
-                        let (guard, _) = self
-                            .inner
-                            .changed
-                            .wait_timeout(state, deadline - now)
-                            .unwrap();
+                        let (guard, _) = wait_timeout(&self.inner.changed, state, deadline - now);
                         state = guard;
                     }
                     None => {
-                        state = self.inner.changed.wait(state).unwrap();
+                        state = wait(&self.inner.changed, state);
                     }
                 }
             }
@@ -259,7 +261,7 @@ mod unix {
         /// rather than blocking the child's status sender.
         pub fn subscribe(&self) -> Receiver<Signal> {
             let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE);
-            self.inner.subs.lock().unwrap().push(tx);
+            lock(&self.inner.subs).push(tx);
             rx
         }
     }
@@ -321,7 +323,7 @@ mod unix {
 
     fn dispatch(inner: &Inner, signal: Signal) {
         {
-            let mut state = inner.state.lock().unwrap();
+            let mut state = lock(&inner.state);
             let next = apply(*state, &signal);
             if next != *state {
                 *state = next;
@@ -331,7 +333,7 @@ mod unix {
         if matches!(signal, Signal::Unknown(_)) {
             inner.unknown.fetch_add(1, Ordering::Relaxed);
         }
-        let mut subs = inner.subs.lock().unwrap();
+        let mut subs = lock(&inner.subs);
         subs.retain(|tx| match tx.try_send(signal.clone()) {
             Ok(()) | Err(TrySendError::Full(_)) => true,
             Err(TrySendError::Disconnected(_)) => false,

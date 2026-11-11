@@ -19,6 +19,7 @@ mod unix {
     use tokio::task::JoinHandle;
 
     use crate::status::{InstanceState, Signal, apply};
+    use crate::sync::lock;
     use crate::{Error, Result};
 
     const SUBSCRIBER_QUEUE: usize = 1024;
@@ -142,7 +143,7 @@ mod unix {
         /// rather than blocking the child's status sender.
         pub fn subscribe(&self) -> mpsc::Receiver<Signal> {
             let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE);
-            self.inner.subs.lock().unwrap().push(tx);
+            lock(&self.inner.subs).push(tx);
             rx
         }
     }
@@ -199,7 +200,7 @@ mod unix {
         if matches!(signal, Signal::Unknown(_)) {
             inner.unknown.fetch_add(1, Ordering::Relaxed);
         }
-        let mut subs = inner.subs.lock().unwrap();
+        let mut subs = lock(&inner.subs);
         subs.retain(|tx| match tx.try_send(signal.clone()) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
             Err(mpsc::error::TrySendError::Closed(_)) => false,

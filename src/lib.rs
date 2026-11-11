@@ -44,10 +44,26 @@
 //!
 //! The SDK's data types derive `Serialize`/`Deserialize`; session files are
 //! read with serde throughout.
+//!
+//! Supported platforms are Linux, macOS, FreeBSD, OpenBSD, NetBSD, and
+//! DragonFly BSD. Everything else is rejected at compile time.
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+)))]
+compile_error!(
+    "zerostack-client-sdk supports Linux, macOS, FreeBSD, OpenBSD, NetBSD, and DragonFly BSD only"
+);
 
 mod error;
 mod path;
 mod session_lock;
+mod sync;
 
 #[cfg(feature = "async")]
 pub mod asynchronous;

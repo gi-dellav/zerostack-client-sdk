@@ -23,6 +23,7 @@ use crate::{
 
 /// Settings for one checkpointed [`Loop`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoopOptions {
     /// Maximum attempts in one run/resume cycle.
     pub max_attempts: usize,
@@ -106,6 +107,7 @@ impl LoopOptions {
 
 /// One attempt recorded by a [`Loop`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoopAttempt {
     /// Attempt number.
     pub attempt: u32,
@@ -142,6 +144,7 @@ impl LoopAttempt {
 
 /// Why a loop stopped without passing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LoopFailure {
     /// The attempt budget ran out with no passing check.
     AttemptsExhausted,
@@ -153,6 +156,7 @@ pub enum LoopFailure {
 
 /// What a loop returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LoopOutcome {
     /// At least one attempt passed the check.
     Passed {

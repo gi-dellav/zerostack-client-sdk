@@ -25,6 +25,7 @@ pub const INSTALL_SCRIPT_URL: &str =
 /// them, so flag presence is the probe. Entries are the long flags verbatim,
 /// e.g. `--status-socket`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// Version string as printed by `--version` (`1.8.5`), when readable.
     pub version: Option<String>,

@@ -17,6 +17,7 @@ use crate::instance::{
     decode_utf8, kill_group,
 };
 use crate::status::{InstanceState, Signal};
+use crate::sync::lock as lock_mutex;
 use crate::{Command, Error, InstanceId, Result};
 
 /// A running (or finished) zerostack process driven by Tokio.
@@ -435,7 +436,7 @@ impl AsyncOutputBus {
 
     fn subscribe(&self) -> mpsc::Receiver<OutputEvent> {
         let (tx, rx) = mpsc::channel(1024);
-        self.subscribers.lock().unwrap().push(tx);
+        lock_mutex(&self.subscribers).push(tx);
         rx
     }
 
@@ -446,7 +447,7 @@ impl AsyncOutputBus {
         if let Some(observer) = &self.observer {
             observer.call(&event);
         }
-        let mut subscribers = self.subscribers.lock().unwrap();
+        let mut subscribers = lock_mutex(&self.subscribers);
         subscribers.retain(|tx| match tx.try_send(event.clone()) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
             Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -573,7 +574,7 @@ impl AsyncPipe {
                         if let Some(text) = decode_utf8(&mut pending, false) {
                             events.publish(OutputEvent { stream, text });
                         }
-                        let mut state = thread_state.lock().unwrap();
+                        let mut state = lock_mutex(&thread_state);
                         let room = cap.saturating_sub(state.buf.len());
                         let take = room.min(n);
                         state.buf.extend_from_slice(&chunk[..take]);
@@ -592,7 +593,7 @@ impl AsyncPipe {
                 events.publish(OutputEvent { stream, text });
             }
             {
-                let mut state = thread_state.lock().unwrap();
+                let mut state = lock_mutex(&thread_state);
                 state.done = true;
                 if failed {
                     state.truncated = true;
@@ -633,7 +634,7 @@ impl AsyncPipe {
     }
 
     fn snapshot(&self) -> (String, bool) {
-        let state = self.state.lock().unwrap();
+        let state = lock_mutex(&self.state);
         (
             String::from_utf8_lossy(&state.buf).into_owned(),
             state.truncated || !state.done,

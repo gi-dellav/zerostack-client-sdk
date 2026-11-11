@@ -16,10 +16,7 @@ if read -r line; then echo "stdin=$line"; else echo "stdin=eof"; fi"#;
 fn run(cmd: Command) -> String {
     let mut instance = Instance::spawn(
         &cmd,
-        SpawnOptions {
-            capture: Capture::Piped,
-            ..SpawnOptions::default()
-        },
+        support::spawn_options(|opts| opts.capture = Capture::Piped),
     )
     .expect("spawn stub");
     let (status, output) = instance

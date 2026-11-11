@@ -7,8 +7,7 @@ mod support;
 use std::path::Path;
 
 use zerostack_client_sdk::{
-    AgentCheckpointStatus, AsyncAgent, AsyncFleet, AsyncLoop, Command, FleetOptions, LoopOptions,
-    PermissionMode,
+    AgentCheckpointStatus, AsyncAgent, AsyncFleet, AsyncLoop, Command, LoopOptions, PermissionMode,
 };
 
 const ASYNC_AGENT_STUB: &str = r#"count=0
@@ -157,10 +156,9 @@ async fn async_agent_and_loop_can_run_through_a_fleet() {
     let dir = support::temp_dir();
     let cmd = command(dir.path(), "zerostack-async-fleet", None);
     let agent = agent(&cmd, dir.path());
-    let mut fleet = AsyncFleet::new(FleetOptions {
-        status_dir: Some(dir.path().join("status")),
-        ..FleetOptions::default()
-    });
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(dir.path().join("status"))
+    }));
 
     let out = agent.run_in_fleet(&mut fleet, "hello").await.unwrap();
     assert_eq!(out.code, Some(0));

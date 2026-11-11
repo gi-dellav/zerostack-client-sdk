@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-use zerostack_client_sdk::{InstanceState, Signal, StatusListener};
+use zerostack_client_sdk::{Error, InstanceState, Signal, StatusListener};
 
 mod support;
 
@@ -75,6 +75,18 @@ fn unknown_lines_are_counted_and_ignored() {
     assert_eq!(listener.unknown_count(), 1);
     // A future `blocked:` reason is a permission-style wait.
     assert_eq!(listener.state(), InstanceState::WaitingPermission);
+}
+
+#[test]
+fn overlong_socket_paths_are_rejected_with_a_hint() {
+    let dir = support::temp_dir();
+    let path = dir.path().join("x".repeat(300));
+    let err = StatusListener::bind(&path).unwrap_err();
+    let message = err.to_string();
+    assert!(matches!(&err, Error::InvalidArgs(_)), "{err}");
+    assert!(message.contains("at most"), "{message}");
+    assert!(message.contains("shorter"), "{message}");
+    assert!(!path.exists(), "the overlong path must not be created");
 }
 
 #[test]

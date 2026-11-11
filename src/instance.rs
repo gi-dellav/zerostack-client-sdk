@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::status::{InstanceState, Signal, StatusListener};
+use crate::sync::{lock as lock_mutex, wait_timeout};
 use crate::{Command, Error, Result};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +83,7 @@ impl From<InstanceId> for String {
 /// Which stream an [`OutputEvent`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Stream {
     /// The child's stdout.
     Stdout,
@@ -100,6 +102,7 @@ impl fmt::Display for Stream {
 
 /// One live output chunk, before the capture buffer's byte cap is applied.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct OutputEvent {
     /// Stream the chunk came from.
     pub stream: Stream,
@@ -156,7 +159,7 @@ impl OutputBus {
 
     fn subscribe(&self) -> Receiver<OutputEvent> {
         let (tx, rx) = mpsc::sync_channel(1024);
-        self.subscribers.lock().unwrap().push(tx);
+        lock_mutex(&self.subscribers).push(tx);
         rx
     }
 
@@ -167,7 +170,7 @@ impl OutputBus {
         if let Some(observer) = &self.observer {
             observer.call(&event);
         }
-        let mut subscribers = self.subscribers.lock().unwrap();
+        let mut subscribers = lock_mutex(&self.subscribers);
         subscribers.retain(|tx| match tx.try_send(event.clone()) {
             Ok(()) | Err(TrySendError::Full(_)) => true,
             Err(TrySendError::Disconnected(_)) => false,
@@ -178,6 +181,7 @@ impl OutputBus {
 /// Where the child's stdout/stderr go.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Capture {
     /// Drained by reader threads into memory, capped at
     /// [`SpawnOptions::max_output_bytes`]. Default.
@@ -196,6 +200,7 @@ pub enum Capture {
 
 /// Per-instance spawn settings.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct SpawnOptions {
     /// Output capture strategy.
     pub capture: Capture,
@@ -285,6 +290,7 @@ impl SpawnOptions {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[non_exhaustive]
 pub struct ExitStatus {
     /// Exit code, or `None` when it was killed by a signal.
     pub code: Option<i32>,
@@ -313,6 +319,7 @@ impl ExitStatus {
 
 /// Captured stdout/stderr of a finished (or still running) instance.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct Output {
     /// Collected stdout.
     pub stdout: String,
@@ -942,7 +949,7 @@ impl Pipe {
                             if let Some(text) = decode_utf8(&mut pending, false) {
                                 events.publish(OutputEvent { stream, text });
                             }
-                            let mut state = lock.lock().unwrap();
+                            let mut state = lock_mutex(lock);
                             let room = cap.saturating_sub(state.buf.len());
                             let take = room.min(n);
                             state.buf.extend_from_slice(&chunk[..take]);
@@ -960,7 +967,7 @@ impl Pipe {
                 if let Some(text) = decode_utf8(&mut pending, true) {
                     events.publish(OutputEvent { stream, text });
                 }
-                let mut state = lock.lock().unwrap();
+                let mut state = lock_mutex(lock);
                 state.done = true;
                 if failed {
                     state.truncated = true;
@@ -975,13 +982,13 @@ impl Pipe {
 
     fn read_until(&self, deadline: Instant) -> (String, bool) {
         let (lock, changed) = &*self.state;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock_mutex(lock);
         while !state.done {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let (next, timeout) = changed.wait_timeout(state, deadline - now).unwrap();
+            let (next, timeout) = wait_timeout(changed, state, deadline - now);
             state = next;
             if timeout.timed_out() && !state.done {
                 break;

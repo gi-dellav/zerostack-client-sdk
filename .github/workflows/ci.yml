@@ -68,6 +68,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --all-targets --all-features
 
+  bsd:
+    name: FreeBSD check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-freebsd
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets --all-features --target x86_64-unknown-freebsd
+
   docs:
     runs-on: ubuntu-latest
     steps:

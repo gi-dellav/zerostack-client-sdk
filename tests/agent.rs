@@ -5,8 +5,8 @@ mod support;
 use std::path::Path;
 
 use zerostack_client_sdk::{
-    Agent, AgentCheckpointStatus, Command, Conversation, Error, Fleet, FleetOptions, Loop,
-    LoopFailure, LoopOptions, PermissionMode, Run, SessionStore,
+    Agent, AgentCheckpointStatus, Command, Conversation, Error, Fleet, Loop, LoopFailure,
+    LoopOptions, PermissionMode, Run, SessionStore,
 };
 
 /// Writes one session per attempt, records a global attempt counter in the
@@ -308,10 +308,9 @@ fn agent_and_loop_can_run_through_a_fleet() {
     let dir = support::temp_dir();
     let cmd = command(dir.path(), "zerostack-fleet-agent", None);
     let agent = agent(&cmd, dir.path());
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: Some(dir.path().join("status")),
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(dir.path().join("status"))
+    }));
 
     let out = agent.run_in_fleet(&mut fleet, "hello").unwrap();
     assert_eq!(out.code, Some(0));

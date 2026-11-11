@@ -23,6 +23,7 @@ use crate::{Command, Error, Result};
 /// Unknown roles are preserved verbatim so a newer zerostack does not make the
 /// whole session unreadable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MessageRole {
     /// The user's prompt.
     User,
@@ -107,6 +108,7 @@ impl<'de> Deserialize<'de> for MessageRole {
 
 /// The source of a loaded prompt file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum PromptSource {
     /// The prompt shipped with zerostack.
     #[default]
@@ -164,6 +166,7 @@ impl<'de> Deserialize<'de> for PromptSource {
 
 /// One stored session, as far as the SDK understands it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionRecord {
     /// Session id (also the file stem).
     #[serde(default)]
@@ -278,6 +281,7 @@ impl SessionRecord {
 
 /// One stored conversation message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionMessageRecord {
     /// `user` / `assistant` / whatever a later version adds.
     #[serde(default)]
@@ -314,6 +318,7 @@ impl SessionMessageRecord {
 /// are kept in [`ToolRecord::Unknown`] so a newer format still round-trips.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum ToolRecord {
     /// A tool call requested by the model.
     Call {
@@ -387,6 +392,7 @@ impl ToolRecord {
 
 /// One context compaction.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CompactionRecord {
     /// Summary text.
     #[serde(default)]
@@ -410,6 +416,7 @@ pub struct CompactionRecord {
 
 /// One permanently accepted permission.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PermissionAllowEntry {
     /// Tool name.
     #[serde(default)]
@@ -424,6 +431,7 @@ pub struct PermissionAllowEntry {
 
 /// The prompt active when a session was last saved.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PromptRef {
     /// Prompt name.
     #[serde(default)]
@@ -842,8 +850,124 @@ fn expand_tilde_with_home(path: PathBuf, home: Option<PathBuf>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn json_value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(|value| Value::Number(value.into())),
+            any::<String>().prop_map(Value::String),
+        ];
+        leaf.prop_recursive(4, 64, 8, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..8).prop_map(Value::Array),
+                prop::collection::btree_map(any::<String>(), inner, 0..8)
+                    .prop_map(|entries| Value::Object(entries.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn arbitrary_text_never_panics(text in any::<String>()) {
+            let path = Path::new("fuzz.json");
+            if let Ok(record) = parse_session(path, &text) {
+                let rendered = serde_json::to_string(&record).unwrap();
+                parse_session(path, &rendered).expect("a parsed record must serialize and reparse");
+            }
+            let _ = parse_session_lossy(path, &text);
+        }
+
+        #[test]
+        fn arbitrary_json_roundtrips_without_error(value in json_value()) {
+            let json = serde_json::to_string(&value).unwrap();
+            let path = Path::new("fuzz.json");
+            if let Ok(record) = parse_session(path, &json) {
+                let rendered = serde_json::to_string(&record).unwrap();
+                parse_session(path, &rendered)
+                    .expect("a parsed record must serialize and reparse");
+            }
+        }
+
+        #[test]
+        fn unknown_top_level_fields_survive(
+            extras in proptest::collection::btree_map(
+                proptest::string::string_regex("x_[a-z]{0,8}").unwrap(),
+                json_value(),
+                0..8,
+            ),
+        ) {
+            let mut object = Map::new();
+            object.insert("id".into(), Value::String("abc".into()));
+            object.insert("name".into(), Value::String("sdk".into()));
+            let mut message = Map::new();
+            message.insert("role".into(), Value::String("user".into()));
+            message.insert("content".into(), Value::String("hi".into()));
+            object.insert("messages".into(), Value::Array(vec![Value::Object(message)]));
+            for (key, value) in &extras {
+                object.insert(key.clone(), value.clone());
+            }
+
+            let json = Value::Object(object).to_string();
+            let record = parse_session(Path::new("fuzz.json"), &json).unwrap();
+            for (key, value) in &extras {
+                prop_assert_eq!(record.extra.get(key), Some(value));
+            }
+
+            let rendered = serde_json::to_string(&record).unwrap();
+            let back = parse_session(Path::new("fuzz.json"), &rendered).unwrap();
+            for (key, value) in &extras {
+                prop_assert_eq!(back.extra.get(key), Some(value));
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_mutated_sessions_never_panic() {
+        const BASE: &str = r#"{
+            "id": "abc",
+            "name": "sdk",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "tool_call", "content": "read", "tool": {"id": 1, "name": "read", "args": {"path": "x"}}}
+            ],
+            "total_cost": 0.25,
+            "brand_new_top_level": {"x": true}
+        }"#;
+        const PALETTE: &[u8] = b"{}[]\",:0123456789abcdefghijklmnopqrstuvwxyz \n";
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let path = Path::new("fuzz.json");
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut bytes = BASE.as_bytes().to_vec();
+            for _ in 0..(state % 16) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if bytes.is_empty() {
+                    break;
+                }
+                let index = (state as usize) % bytes.len();
+                let replacement = PALETTE[(state >> 16) as usize % PALETTE.len()];
+                match state % 3 {
+                    0 => bytes[index] = replacement,
+                    1 => bytes.insert(index, replacement),
+                    _ => {
+                        bytes.remove(index);
+                    }
+                }
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let _ = parse_session(path, text);
+                let _ = parse_session_lossy(path, text);
+            }
+        }
+    }
 
     struct DataDirEnv(Option<std::ffi::OsString>);
 

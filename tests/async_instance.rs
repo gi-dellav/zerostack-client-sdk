@@ -47,10 +47,7 @@ async fn output_is_capped_and_flagged() {
     let command = cmd(dir.path(), "printf 'abcdefghij'");
     let mut instance = AsyncInstance::spawn(
         &command,
-        SpawnOptions {
-            max_output_bytes: 4,
-            ..SpawnOptions::default()
-        },
+        support::spawn_options(|opts| opts.max_output_bytes = 4),
     )
     .await
     .unwrap();
@@ -154,10 +151,7 @@ async fn terminate_returns_within_the_grace_period() {
     let command = cmd(dir.path(), "exec sleep 30");
     let mut instance = AsyncInstance::spawn(
         &command,
-        SpawnOptions {
-            termination_grace: Duration::from_secs(2),
-            ..SpawnOptions::default()
-        },
+        support::spawn_options(|opts| opts.termination_grace = Duration::from_secs(2)),
     )
     .await
     .unwrap();

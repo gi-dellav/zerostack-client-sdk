@@ -7,7 +7,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
-use zerostack_client_sdk::{AsyncFleet, Command, Error, FleetOptions, InstanceState, Signal};
+use zerostack_client_sdk::{AsyncFleet, Command, Error, InstanceState, Signal};
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -23,10 +23,9 @@ fn alive(pid: u32) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_all_reports_every_instance() {
     let dir = support::temp_dir();
-    let mut fleet = AsyncFleet::new(FleetOptions {
-        status_dir: Some(dir.path().join("status")),
-        ..FleetOptions::default()
-    });
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(dir.path().join("status"))
+    }));
 
     let mut ids = Vec::new();
     for body in ["sleep 0.1\nexit 0", "sleep 0.2\nexit 4", "exit 7"] {
@@ -54,10 +53,9 @@ async fn wait_all_reports_every_instance() {
 async fn status_signals_are_merged_and_tagged() {
     let dir = support::temp_dir();
     let status_dir = dir.path().join("status");
-    let mut fleet = AsyncFleet::new(FleetOptions {
-        status_dir: Some(status_dir.clone()),
-        ..FleetOptions::default()
-    });
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(status_dir.clone())
+    }));
 
     let a = fleet.spawn(&cmd(dir.path(), "exec sleep 5")).await.unwrap();
     let b = fleet.spawn(&cmd(dir.path(), "exec sleep 5")).await.unwrap();
@@ -103,11 +101,10 @@ async fn status_signals_are_merged_and_tagged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_parallel_waits_asynchronously_for_a_slot() {
     let dir = support::temp_dir();
-    let mut fleet = AsyncFleet::new(FleetOptions {
-        max_parallel: 1,
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| {
+        opts.max_parallel = 1;
+        opts.status_dir = None;
+    }));
 
     fleet
         .spawn(&cmd(dir.path(), "exec sleep 0.4"))
@@ -134,11 +131,10 @@ async fn max_parallel_waits_asynchronously_for_a_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_max_parallel_is_an_error() {
     let dir = support::temp_dir();
-    let mut fleet = AsyncFleet::new(FleetOptions {
-        max_parallel: 0,
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| {
+        opts.max_parallel = 0;
+        opts.status_dir = None;
+    }));
     let err = fleet.spawn(&cmd(dir.path(), "exit 0")).await.unwrap_err();
     assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
 }
@@ -163,10 +159,7 @@ async fn fleet_exposes_sessions_and_output_for_its_instances() {
     let binary = support::stub_with_version(dir.path(), "zerostack-session", SESSION_STUB);
     let command = Command::new(&binary).print().message("go").data_dir(&data);
 
-    let mut fleet = AsyncFleet::new(FleetOptions {
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| opts.status_dir = None));
     let id = fleet.spawn(&command).await.unwrap();
     fleet.wait_all(Some(Duration::from_secs(10))).await.unwrap();
 
@@ -187,10 +180,7 @@ async fn fleet_exposes_sessions_and_output_for_its_instances() {
 async fn fleet_can_be_dropped_with_live_children() {
     let dir = support::temp_dir();
     let pid = {
-        let mut fleet = AsyncFleet::new(FleetOptions {
-            status_dir: None,
-            ..FleetOptions::default()
-        });
+        let mut fleet = AsyncFleet::new(support::fleet_options(|opts| opts.status_dir = None));
         let id = fleet
             .spawn(&cmd(dir.path(), "exec sleep 30"))
             .await
@@ -212,10 +202,7 @@ async fn fleet_can_be_dropped_with_live_children() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finished_instances_can_be_evicted() {
     let dir = support::temp_dir();
-    let mut fleet = AsyncFleet::new(FleetOptions {
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| opts.status_dir = None));
     let mut ids = Vec::new();
     for body in ["exit 0", "sleep 0.05\nexit 0", "exit 3"] {
         ids.push(fleet.spawn(&cmd(dir.path(), body)).await.unwrap());

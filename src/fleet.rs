@@ -18,11 +18,16 @@ use crate::{
 
 /// Fleet-wide defaults.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct FleetOptions {
     /// Output capture for every instance.
     pub capture: Capture,
     /// Directory for per-instance status sockets. `None` disables status
     /// signals (instances then only ever report `Starting`/`Exited`).
+    ///
+    /// The default uses a short temp directory because Unix socket paths are
+    /// limited to roughly 100 bytes. A long custom directory is rejected by
+    /// [`crate::StatusListener::bind`] with [`crate::Error::InvalidArgs`].
     pub status_dir: Option<PathBuf>,
     /// Upper bound on concurrently live instances; [`Fleet::spawn`] blocks
     /// while the fleet is full. `usize::MAX` means unlimited.
@@ -36,7 +41,8 @@ impl Default for FleetOptions {
         Self {
             capture: Capture::Piped,
             status_dir: Some(
-                std::env::temp_dir().join(format!("zerostack-sdk-{}", std::process::id())),
+                crate::path::short_temp_root()
+                    .join(format!("zerostack-sdk-{}", std::process::id())),
             ),
             max_parallel: usize::MAX,
             termination_grace: Duration::from_secs(5),
@@ -46,6 +52,7 @@ impl Default for FleetOptions {
 
 /// A point-in-time view of one managed instance.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct InstanceSnapshot {
     /// SDK-side id.
     pub id: InstanceId,

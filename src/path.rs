@@ -1,6 +1,6 @@
 //! Shared path-component validation.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Whether `value` is safe to use as one filename component.
 ///
@@ -15,6 +15,22 @@ pub(crate) fn is_safe_component(value: &str) -> bool {
     }
     let mut components = Path::new(value).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// A short base directory for Unix sockets.
+///
+/// `sockaddr_un::sun_path` is small (104 bytes on macOS/BSD, 108 on Linux),
+/// and `std::env::temp_dir()` is often `/var/folders/...` on macOS. Prefer
+/// `/tmp` so generated socket paths stay well under the limit.
+pub(crate) fn short_temp_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let tmp = PathBuf::from("/tmp");
+        if tmp.is_dir() {
+            return tmp;
+        }
+    }
+    std::env::temp_dir()
 }
 
 #[cfg(test)]

@@ -44,10 +44,7 @@ fn output_is_capped_and_flagged() {
     let command = cmd(dir.path(), "printf 'abcdefghij'");
     let mut instance = Instance::spawn(
         &command,
-        SpawnOptions {
-            max_output_bytes: 4,
-            ..SpawnOptions::default()
-        },
+        support::spawn_options(|opts| opts.max_output_bytes = 4),
     )
     .unwrap();
     let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
@@ -131,10 +128,7 @@ fn terminate_returns_within_the_grace_period() {
     let command = cmd(dir.path(), "exec sleep 30");
     let mut instance = Instance::spawn(
         &command,
-        SpawnOptions {
-            termination_grace: Duration::from_secs(2),
-            ..SpawnOptions::default()
-        },
+        support::spawn_options(|opts| opts.termination_grace = Duration::from_secs(2)),
     )
     .unwrap();
     let pid = instance.pid();
@@ -215,11 +209,10 @@ fn session_name_is_forwarded_as_the_name_flag() {
     let command = cmd(dir.path(), r#"for arg in "$@"; do echo "arg=$arg"; done"#);
     let mut instance = Instance::spawn(
         &command,
-        SpawnOptions {
-            capture: Capture::Piped,
-            session_name: Some("sdk-name".into()),
-            ..SpawnOptions::default()
-        },
+        support::spawn_options(|opts| {
+            opts.capture = Capture::Piped;
+            opts.session_name = Some("sdk-name".into());
+        }),
     )
     .unwrap();
     assert_eq!(instance.session_name(), Some("sdk-name"));
@@ -255,7 +248,7 @@ fn session_name_reports_a_name_configured_on_the_command() {
 fn relative_status_socket_paths_are_passed_absolutely() {
     let cwd = std::env::current_dir().unwrap();
     let dir = tempfile::Builder::new()
-        .prefix("zerostack-sdk-relative-socket-")
+        .prefix("zs-")
         .tempdir_in(&cwd)
         .unwrap();
     let work = dir.path().join("work");
@@ -408,10 +401,9 @@ fn process_group_kills_background_descendants() {
 
     let mut instance = Instance::spawn(
         &command,
-        SpawnOptions {
-            output_drain_timeout: Duration::from_millis(500),
-            ..SpawnOptions::default()
-        },
+        support::spawn_options(|opts| {
+            opts.output_drain_timeout = Duration::from_millis(500);
+        }),
     )
     .unwrap();
     let (status, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();

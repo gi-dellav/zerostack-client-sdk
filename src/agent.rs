@@ -31,6 +31,7 @@ pub const AGENT_CHECKPOINT_VERSION: u32 = 1;
 
 /// Token and cost usage for one agent turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Usage {
     /// Input tokens consumed by the turn.
     pub input_tokens: u64,
@@ -90,6 +91,7 @@ impl Usage {
 
 /// What one configured agent run produced.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AgentOutput {
     /// Response text: stdout with trailing whitespace trimmed.
     pub text: String,
@@ -138,6 +140,7 @@ impl AgentOutput {
 /// Lifecycle of one checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AgentCheckpointStatus {
     /// Saved before an attempt; a process crash can leave this as the latest.
     Running,
@@ -160,6 +163,7 @@ impl AgentCheckpointStatus {
 
 /// One persisted snapshot of an agent attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AgentCheckpoint {
     /// On-disk schema version.
     pub version: u32,

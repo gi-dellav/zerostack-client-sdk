@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Rust SDK for managing zerostack instances (CLI processes)"
-license = "GPL-3.0-only"
+license = "MIT"
 readme = "README.md"
 repository = "https://github.com/gi-dellav/zerostack-client-sdk"
 documentation = "https://docs.rs/zerostack-client-sdk"
@@ -31,6 +31,7 @@ tokio = { version = "1", features = [
 ], optional = true }
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

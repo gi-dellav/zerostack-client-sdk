@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use zerostack_client_sdk::{Command, Error, Fleet, FleetOptions, InstanceState, Signal};
+use zerostack_client_sdk::{Command, Error, Fleet, InstanceState, Signal};
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     // One file per stub: rewriting a script that a live instance is still
@@ -22,10 +22,9 @@ fn cmd(dir: &std::path::Path, body: &str) -> Command {
 fn wait_all_reports_every_instance() {
     let dir = support::temp_dir();
     let status_dir = dir.path().join("status");
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: Some(status_dir.clone()),
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(status_dir.clone())
+    }));
 
     let mut ids = Vec::new();
     for body in ["sleep 0.1\nexit 0", "sleep 0.2\nexit 4", "exit 7"] {
@@ -54,10 +53,9 @@ fn wait_all_reports_every_instance() {
 fn status_signals_are_merged_and_tagged() {
     let dir = support::temp_dir();
     let status_dir = dir.path().join("status");
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: Some(status_dir.clone()),
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(status_dir.clone())
+    }));
 
     let a = fleet.spawn(&cmd(dir.path(), "exec sleep 5")).unwrap();
     let b = fleet.spawn(&cmd(dir.path(), "exec sleep 5")).unwrap();
@@ -98,11 +96,10 @@ fn status_signals_are_merged_and_tagged() {
 #[test]
 fn max_parallel_blocks_until_a_slot_frees() {
     let dir = support::temp_dir();
-    let mut fleet = Fleet::new(FleetOptions {
-        max_parallel: 1,
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| {
+        opts.max_parallel = 1;
+        opts.status_dir = None;
+    }));
 
     fleet.spawn(&cmd(dir.path(), "exec sleep 0.4")).unwrap();
     let started = Instant::now();
@@ -122,11 +119,10 @@ fn max_parallel_blocks_until_a_slot_frees() {
 #[test]
 fn zero_max_parallel_is_an_error() {
     let dir = support::temp_dir();
-    let mut fleet = Fleet::new(FleetOptions {
-        max_parallel: 0,
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| {
+        opts.max_parallel = 0;
+        opts.status_dir = None;
+    }));
     let err = fleet.spawn(&cmd(dir.path(), "exit 0")).unwrap_err();
     assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
 }
@@ -135,10 +131,7 @@ fn zero_max_parallel_is_an_error() {
 fn fleet_can_be_dropped_with_live_children() {
     let dir = support::temp_dir();
     let pid = {
-        let mut fleet = Fleet::new(FleetOptions {
-            status_dir: None,
-            ..FleetOptions::default()
-        });
+        let mut fleet = Fleet::new(support::fleet_options(|opts| opts.status_dir = None));
         let id = fleet.spawn(&cmd(dir.path(), "exec sleep 30")).unwrap();
         fleet.get(&id).unwrap().pid()
     };
@@ -175,10 +168,7 @@ fn fleet_exposes_sessions_and_output_for_its_instances() {
     let binary = support::stub_with_version(dir.path(), "zerostack-session", SESSION_STUB);
     let command = Command::new(&binary).print().message("go").data_dir(&data);
 
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| opts.status_dir = None));
     let id = fleet.spawn(&command).unwrap();
     fleet.wait_all(Some(Duration::from_secs(10))).unwrap();
 
@@ -197,10 +187,7 @@ fn fleet_exposes_sessions_and_output_for_its_instances() {
 #[test]
 fn finished_instances_can_be_evicted() {
     let dir = support::temp_dir();
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| opts.status_dir = None));
     let mut ids = Vec::new();
     for body in ["exit 0", "sleep 0.05\nexit 0", "exit 3"] {
         ids.push(fleet.spawn(&cmd(dir.path(), body)).unwrap());
@@ -220,10 +207,7 @@ fn finished_instances_can_be_evicted() {
 #[test]
 fn remove_returns_a_live_instance() {
     let dir = support::temp_dir();
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: None,
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| opts.status_dir = None));
     let id = fleet.spawn(&cmd(dir.path(), "exec sleep 30")).unwrap();
     let pid = fleet.get(&id).unwrap().pid();
 
@@ -264,10 +248,9 @@ echo ok"#,
         .message("go")
         .status_socket(dir.path().join("old.sock"));
 
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: Some(dir.path().join("status")),
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(dir.path().join("status"))
+    }));
     let id = fleet.spawn(&command).unwrap();
     let snapshots = fleet.wait_all(Some(Duration::from_secs(10))).unwrap();
     let snapshot = snapshots.iter().find(|s| s.id == id).unwrap();
@@ -279,10 +262,9 @@ echo ok"#,
 fn next_event_returns_tagged_status_signals() {
     let dir = support::temp_dir();
     let status_dir = dir.path().join("status");
-    let mut fleet = Fleet::new(FleetOptions {
-        status_dir: Some(status_dir.clone()),
-        ..FleetOptions::default()
-    });
+    let mut fleet = Fleet::new(support::fleet_options(|opts| {
+        opts.status_dir = Some(status_dir.clone())
+    }));
     let id = fleet.spawn(&cmd(dir.path(), "exec sleep 5")).unwrap();
 
     let socket = status_dir.join(format!("{id}.sock"));

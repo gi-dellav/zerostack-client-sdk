@@ -14,10 +14,37 @@ use zerostack_client_sdk::Binary;
 /// stub scripts and tests that spawn must not overlap.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// A scratch directory that deletes itself.
+/// Build non-exhaustive [`FleetOptions`](zerostack_client_sdk::FleetOptions).
+pub fn fleet_options(
+    configure: impl FnOnce(&mut zerostack_client_sdk::FleetOptions),
+) -> zerostack_client_sdk::FleetOptions {
+    let mut options = zerostack_client_sdk::FleetOptions::default();
+    configure(&mut options);
+    options
+}
+
+/// Build non-exhaustive [`SpawnOptions`](zerostack_client_sdk::SpawnOptions).
+pub fn spawn_options(
+    configure: impl FnOnce(&mut zerostack_client_sdk::SpawnOptions),
+) -> zerostack_client_sdk::SpawnOptions {
+    let mut options = zerostack_client_sdk::SpawnOptions::default();
+    configure(&mut options);
+    options
+}
+
+/// A short scratch directory that deletes itself.
+///
+/// Unix socket paths are limited to roughly 100 bytes, and macOS temp dirs are
+/// long (`/var/folders/...`), so prefer `/tmp` with a tiny prefix.
 pub fn temp_dir() -> TempDir {
+    #[cfg(unix)]
+    if Path::new("/tmp").is_dir()
+        && let Ok(dir) = tempfile::Builder::new().prefix("zs-").tempdir_in("/tmp")
+    {
+        return dir;
+    }
     tempfile::Builder::new()
-        .prefix("zerostack-sdk-test-")
+        .prefix("zs-")
         .tempdir()
         .expect("create temp dir")
 }

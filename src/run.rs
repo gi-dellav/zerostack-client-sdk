@@ -16,6 +16,7 @@ pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a finished `-p` run produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct PrintOutput {
     /// The response text: stdout with trailing whitespace trimmed.
     ///
@@ -50,6 +51,7 @@ impl PrintOutput {
 /// The default keeps the historical `Run::print` behaviour: a 300-second
 /// budget, a 16 MiB capture cap, and no session name.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct RunOptions {
     /// Wall-clock budget for the child.
     pub timeout: Duration,
@@ -129,6 +131,7 @@ impl RunOptions {
 
 /// A completed run plus the session file it produced, when one exists.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct SessionOutput {
     /// The normal one-shot result.
     pub output: PrintOutput,

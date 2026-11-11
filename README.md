@@ -33,6 +33,18 @@ preflight manually.
 | --- | --- |
 | 0.1.x | >= 1.8.0, tested with 1.8.5 |
 
+## Platform support
+
+Supported platforms are **Linux**, **macOS**, **FreeBSD**, **OpenBSD**, **NetBSD**, and
+**DragonFly BSD**. Other platforms are rejected at compile time. Unix domain sockets are required
+for status signals and process-group shutdown. `Binary::install` relies on the upstream installer,
+which supports Linux and macOS; BSD users should install `zerostack` themselves and use
+`Binary::discover` or `Binary::at`.
+
+Unix socket paths are limited to roughly 100 bytes (104 on macOS/BSD, 108 on Linux). The SDK
+checks status-socket paths before binding and returns `Error::InvalidArgs` with a shorter-path
+hint instead of an opaque OS error. `FleetOptions::status_dir` defaults to `/tmp` for this reason.
+
 ## Installing zerostack
 
 If zerostack is not installed, the SDK can run the upstream install script for you:
@@ -289,4 +301,9 @@ cargo clippy --all-targets --features async -- -D warnings
 
 Tests that need a real `zerostack` binary (capability probing, a provider-free `!cmd` run, and
 session-file correlation) print a `skipping:` line and pass when none is installed. Point
-`ZS_BIN` at a build to run them.
+`ZS_BIN` at a build to run them. Session parsing also has property-based tests and a deterministic
+mutation fuzz smoke test (backed by `proptest`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

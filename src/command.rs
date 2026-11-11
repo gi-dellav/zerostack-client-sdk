@@ -20,6 +20,7 @@ use crate::{Binary, Capabilities, Error, Result, SessionRecord};
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Mode {
     /// Terminal UI. Only usable when the SDK process itself has a TTY.
     #[default]
@@ -46,6 +47,7 @@ impl Mode {
 /// Permission mode flags, mirroring `src/startup.rs::resolve_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PermissionMode {
     /// `-R/--restrictive`: ask for every operation.
     Restrictive,
