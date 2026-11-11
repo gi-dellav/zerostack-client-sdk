@@ -60,6 +60,36 @@ impl Conversation {
         let session = store
             .resolve(id_or_name)?
             .ok_or_else(|| Error::InvalidArgs(format!("no session matches {id_or_name:?}")))?;
+        Self::from_session_with_store(command, session, store)
+    }
+
+    /// Resume the most recently updated session, like `zerostack --continue`.
+    pub fn resume_latest(command: &Command) -> Result<Self> {
+        Self::ensure_sessions(command)?;
+        let store = SessionStore::for_command(command);
+        let session = store
+            .latest()?
+            .ok_or_else(|| Error::InvalidArgs("no sessions to resume".into()))?;
+        Self::from_session_with_store(command, session, store)
+    }
+
+    /// Continue from a session record that was already loaded.
+    ///
+    /// This avoids resolving the same record through [`SessionStore`] a second
+    /// time when the caller already has it (for example from
+    /// [`SessionStore::list_recent`]).
+    pub fn from_session(command: &Command, session: SessionRecord) -> Result<Self> {
+        Self::ensure_sessions(command)?;
+        let store = SessionStore::for_command(command);
+        Self::from_session_with_store(command, session, store)
+    }
+
+    fn from_session_with_store(
+        command: &Command,
+        session: SessionRecord,
+        store: SessionStore,
+    ) -> Result<Self> {
+        Self::ensure_sessions(command)?;
         let name = if session.name.is_empty() {
             format!("conv-{}", InstanceId::new())
         } else {

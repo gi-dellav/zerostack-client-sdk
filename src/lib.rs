@@ -8,6 +8,9 @@
 //!   live output, capture output, stop cleanly. [`Run`] wraps the common
 //!   one-shot `-p` case, [`Fleet`] manages many instances at once, and
 //!   [`Conversation`] keeps a multi-turn session across runs.
+//! * [`Agent`] — a named, checkpointed wrapper around a command. It records
+//!   per-attempt JSON checkpoints, exposes per-turn usage, resumes sessions,
+//!   and drives save→run→check retry loops through [`Loop`].
 //! * [`SessionStore`] — read the session files those runs leave on disk,
 //!   including typed tool calls/results and token/cost totals.
 //!
@@ -33,8 +36,8 @@
 //! validity, the minimum version, and every feature-gated flag in the command.
 //!
 //! Enable the optional `async` feature for a native-Tokio API: `AsyncInstance`,
-//! `AsyncStatusListener`, `AsyncRun`, `AsyncFleet`, `AsyncConversation`, and
-//! `AsyncSessionStore`.
+//! `AsyncStatusListener`, `AsyncRun`, `AsyncFleet`, `AsyncConversation`,
+//! `AsyncSessionStore`, `AsyncAgent`, and `AsyncLoop`.
 //!
 //! [`Binary::install`] runs zerostack's upstream install script (Linux and
 //! macOS) and returns a [`Binary`] pointing at the installed executable.
@@ -52,15 +55,21 @@ pub mod asynchronous;
 #[cfg(unix)]
 mod socket;
 
+pub mod agent;
 pub mod binary;
 pub mod command;
 pub mod conversation;
 pub mod fleet;
 pub mod instance;
+pub mod r#loop;
 pub mod run;
 pub mod sessions;
 pub mod status;
 
+pub use agent::{
+    AGENT_CHECKPOINT_VERSION, Agent, AgentCheckpoint, AgentCheckpointStatus, AgentCheckpoints,
+    AgentOutput, Usage,
+};
 pub use binary::{Binary, Capabilities, ENV_BIN, INSTALL_SCRIPT_URL, MIN_ZEROSTACK_VERSION};
 pub use command::{Command, Mode, PermissionMode, provider_api_key_env};
 pub use conversation::Conversation;
@@ -70,6 +79,7 @@ pub use instance::{
     Capture, ExitStatus, Instance, InstanceId, Output, OutputEvent, OutputObserver, SpawnOptions,
     Stream,
 };
+pub use r#loop::{Loop, LoopAttempt, LoopFailure, LoopOptions, LoopOutcome};
 pub use run::{
     DEFAULT_SESSION_TIMEOUT, DEFAULT_TIMEOUT, PrintOutput, Run, RunOptions, SessionOutput,
 };
@@ -81,5 +91,6 @@ pub use status::{InstanceState, Signal, StatusListener, apply};
 
 #[cfg(feature = "async")]
 pub use asynchronous::{
-    AsyncConversation, AsyncFleet, AsyncInstance, AsyncRun, AsyncSessionStore, AsyncStatusListener,
+    AsyncAgent, AsyncConversation, AsyncFleet, AsyncInstance, AsyncLoop, AsyncRun,
+    AsyncSessionStore, AsyncStatusListener,
 };

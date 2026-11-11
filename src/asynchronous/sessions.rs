@@ -88,6 +88,21 @@ impl AsyncSessionStore {
         parse_session(&path, &json)
     }
 
+    /// Load by exact id, or resolve an id prefix/name.
+    pub async fn load_matching(&self, id_or_name: &str) -> Result<Option<SessionRecord>> {
+        self.resolve(id_or_name).await
+    }
+
+    /// The most recently modified readable session.
+    pub async fn latest(&self) -> Result<Option<SessionRecord>> {
+        let mut files = self.session_files().await?;
+        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+        let Some((_, path)) = files.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(self.read_skipping_bad(&path).await)
+    }
+
     /// Sessions ordered newest first by file mtime.
     pub async fn list_recent(&self, limit: usize) -> Result<Vec<SessionRecord>> {
         let mut files = self.session_files().await?;
@@ -235,14 +250,6 @@ impl AsyncSessionStore {
     }
 
     pub(crate) async fn newest_session_id(&self) -> Result<Option<String>> {
-        let mut files = self.session_files().await?;
-        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
-        let Some((_, path)) = files.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(self
-            .read_skipping_bad(&path)
-            .await
-            .map(|session| session.id))
+        Ok(self.latest().await?.map(|session| session.id))
     }
 }

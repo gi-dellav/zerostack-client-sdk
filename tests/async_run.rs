@@ -137,6 +137,34 @@ async fn conversation_keeps_the_session_across_turns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_can_be_continued_from_a_loaded_record() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path());
+
+    let first = AsyncRun::print_session(&command, "one").await.unwrap();
+    let session = first.session.expect("first session");
+
+    let second = AsyncRun::print_session_continuing(&command, &session, "two")
+        .await
+        .unwrap();
+    assert_eq!(second.session.unwrap().id, "sess-1");
+
+    let mut conversation = AsyncConversation::from_session(&command, session).unwrap();
+    let turn = conversation.send("three").await.unwrap();
+    assert_eq!(turn.session.unwrap().id, "sess-1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_zero_exit_can_be_read_without_an_error() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "echo partial >&2\nexit 9");
+
+    let out = AsyncRun::print_allow_failure(&command, "p").await.unwrap();
+    assert_eq!(out.code, Some(9));
+    assert!(out.stderr.contains("partial"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_same_name_sessions_are_serialized() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(

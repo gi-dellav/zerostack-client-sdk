@@ -169,7 +169,26 @@ impl Run {
         prompt: &str,
         options: &RunOptions,
     ) -> Result<PrintOutput> {
-        let (output, _, _) = Self::run_print(command, prompt, options, false)?;
+        let (output, _, _) = Self::run_print(command, prompt, options, false, true)?;
+        Ok(output)
+    }
+
+    /// Run `prompt` and return the response even when the child exits non-zero.
+    ///
+    /// A non-zero exit is reported through [`PrintOutput::code`] instead of
+    /// [`Error::Exit`]. Spawn failures, timeouts, and I/O errors are still
+    /// errors.
+    pub fn print_allow_failure(command: &Command, prompt: &str) -> Result<PrintOutput> {
+        Self::print_allow_failure_with_options(command, prompt, &RunOptions::default())
+    }
+
+    /// [`Run::print_allow_failure`] with full per-run options.
+    pub fn print_allow_failure_with_options(
+        command: &Command,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<PrintOutput> {
+        let (output, _, _) = Self::run_print(command, prompt, options, false, false)?;
         Ok(output)
     }
 
@@ -193,12 +212,71 @@ impl Run {
         prompt: &str,
         options: &RunOptions,
     ) -> Result<SessionOutput> {
-        let (output, session, session_name) = Self::run_print(command, prompt, options, true)?;
+        let (output, session, session_name) =
+            Self::run_print(command, prompt, options, true, true)?;
         Ok(SessionOutput {
             output,
             session,
             session_name,
         })
+    }
+
+    /// [`Run::print_session`] that reports a non-zero exit in the output
+    /// instead of returning [`Error::Exit`].
+    ///
+    /// This is the primitive checkpoint loops use: a failed attempt still has
+    /// stdout, stderr, an exit code, and a session record to inspect or
+    /// continue.
+    pub fn print_session_allow_failure(command: &Command, prompt: &str) -> Result<SessionOutput> {
+        Self::print_session_allow_failure_with_options(command, prompt, &RunOptions::default())
+    }
+
+    /// [`Run::print_session_allow_failure`] with full per-run options.
+    pub fn print_session_allow_failure_with_options(
+        command: &Command,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<SessionOutput> {
+        let (output, session, session_name) =
+            Self::run_print(command, prompt, options, true, false)?;
+        Ok(SessionOutput {
+            output,
+            session,
+            session_name,
+        })
+    }
+
+    /// Continue a loaded session and return both the response and its updated
+    /// record.
+    ///
+    /// Equivalent to setting `--session <id>` on a clone of `command` and
+    /// calling [`Run::print_session_with_options`].
+    pub fn print_session_continuing(
+        command: &Command,
+        session: &SessionRecord,
+        prompt: &str,
+    ) -> Result<SessionOutput> {
+        Self::print_session_continuing_with_options(
+            command,
+            session,
+            prompt,
+            &RunOptions::default(),
+        )
+    }
+
+    /// [`Run::print_session_continuing`] with full per-run options.
+    pub fn print_session_continuing_with_options(
+        command: &Command,
+        session: &SessionRecord,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<SessionOutput> {
+        let command = command.clone().resume_session(session);
+        let mut options = options.clone();
+        // The resumed record keeps its own name; a `--name` here would only
+        // confuse wrappers that honour it while `--session` is set.
+        options.spawn.session_name = None;
+        Self::print_session_with_options(&command, prompt, &options)
     }
 
     /// Run a shell command through zerostack's `!<cmd>` path.
@@ -243,6 +321,7 @@ impl Run {
         prompt: &str,
         options: &RunOptions,
         want_session: bool,
+        fail_on_exit: bool,
     ) -> Result<(PrintOutput, Option<SessionRecord>, Option<String>)> {
         let command = command.clone().print().message(prompt);
         let mut spawn = options.spawn.clone();
@@ -325,7 +404,7 @@ impl Run {
 
         let mut instance = Instance::spawn(&command, spawn)?;
         let (status, output) = instance.wait_output(Some(options.timeout))?;
-        if !status.success {
+        if fail_on_exit && !status.success {
             return Err(Error::Exit {
                 code: status.code,
                 stderr_tail: tail(&output.stderr),

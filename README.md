@@ -13,6 +13,7 @@ available with the `async` feature.
 | Command line | `Command`, `Mode`, `PermissionMode` | every CLI flag as a builder method, provider-env API-key auth, redacted renderings, invalid combinations rejected before a process starts |
 | Supervision | `Instance`, `InstanceId`, `SpawnOptions`, `Capture`, `Output`, `OutputEvent` | spawn, live stdout/stderr streaming, process-group `SIGTERM`→`SIGKILL` shutdown, pipe/file capture, `--status-socket` state, exit signal and duration, bounded output drains |
 | One-shot | `Run`, `RunOptions`, `PrintOutput`, `SessionOutput` | configurable timeouts/capture, response text, exit code, and an optional session record; `Run::shell` needs no provider; `Run::config` reads resolved config |
+| Agents | `Agent`, `AgentCheckpoint`, `AgentCheckpoints`, `Loop` | named agents, per-turn usage deltas, durable JSON checkpoints, resume/history, and save→run→check retry loops with a Rust check closure |
 | Conversations | `Conversation` | multi-turn `-p` runs resumed by session id, with the updated session and cost/token totals each turn |
 | Many | `Fleet`, `FleetOptions`, `InstanceSnapshot` | spawn N instances, merged status events, per-instance output and session lookup, `max_parallel`, `wait_all`, `kill_all`, `remove`/`remove_finished` eviction |
 | Artifacts | `SessionStore`, `SessionRecord`, `ToolRecord` | read-only, forward-compatible parsing of `<data-dir>/sessions/*.json`, including typed tool calls/results and token/cost metadata |
@@ -104,8 +105,11 @@ println!("{:?}", fleet.output(&id).await);
 ```
 
 The async types mirror the sync ones: `AsyncInstance`, `AsyncStatusListener`,
-`AsyncSessionStore`, `AsyncRun`, `AsyncConversation`, and `AsyncFleet`. They use
-`tokio::process`, `tokio::net`, `tokio::fs`, and Tokio tasks rather than blocking threads.
+`AsyncSessionStore`, `AsyncRun`, `AsyncConversation`, `AsyncFleet`, `AsyncAgent`,
+and `AsyncLoop`. They use `tokio::process`, `tokio::net`, `tokio::fs`, and Tokio
+tasks rather than blocking threads. `AsyncAgent`/`AsyncLoop` use the same
+checkpoint format and move checkpoint JSON I/O to Tokio's blocking pool;
+`AsyncLoop::with_command` supports raw commands.
 The runtime must have I/O and time drivers enabled (`#[tokio::main]` enables them; explicit
 builders should use `enable_all()`). `Binary::version_async`/`capabilities_async` and
 `Command::check_async`/`check_binary_async` provide async probing and preflight.
@@ -115,6 +119,92 @@ backpressure behaviour as the sync API. The optional `OutputObserver` callback i
 and runs on a Tokio worker task, so keep it non-blocking. Dropping a running `AsyncInstance`
 or `AsyncFleet` is best-effort: it signals the process group, but an async `Drop` cannot wait
 for every descendant to exit.
+
+## Agents, checkpoints and loops
+
+`Agent` adds identity and durable state on top of a `Command`. Every attempt is
+written under `<data-dir>/agent-checkpoints/<agent>/` (0600 files), and each
+checkpoint stores the correlated session id, attempt number, exit code, text and
+per-turn token/cost usage. Checkpoints need session persistence, so a command
+with `--no-session` is rejected unless you call `without_checkpoints()`.
+
+```rust,no_run
+# fn main() -> zerostack_client_sdk::Result<()> {
+use zerostack_client_sdk::{Agent, Loop, LoopOptions, PermissionMode};
+
+# let binary = zerostack_client_sdk::Binary::discover()?;
+let command = zerostack_client_sdk::Command::new(&binary)
+    .permission(PermissionMode::AcceptAll)
+    .data_dir("/tmp/zs-data");
+
+let agent = Agent::new(&command).with_name("reviewer");
+
+// One shot, checkpointed.
+let first = agent.run("review the diff")?;
+println!("{} ({:?})", first.text, first.usage);
+
+// Continue a session loaded from disk.
+let session = agent.latest_session()?.expect("session");
+let second = agent.run_continuing(&session, "fix the findings")?;
+println!("{}", second.text);
+
+// Save -> run -> check loop. Failed attempts are data, not errors;
+// exit_code() is 0 only when the check passes.
+let outcome = Loop::new(agent, |attempt| {
+    attempt
+        .output
+        .as_ref()
+        .is_some_and(|output| output.success() && output.text.contains("clean"))
+})
+.with_options(LoopOptions::default().max_attempts(3))
+.run("make the check pass")?;
+std::process::exit(outcome.exit_code());
+# }
+```
+
+`Run::print_session_allow_failure` returns stdout/stderr/exit code even when the
+child exits non-zero, which is what the loop uses to inspect failed attempts.
+`agent.history()`, `agent.resume_latest(prompt)`, and `Loop::resume_latest()`
+continue after a crash. `SessionStore::latest`/`load_matching`,
+`Run::print_session_continuing`, and `Conversation::from_session`/`resume_latest`
+do the corresponding session work outside an agent.
+
+A loop can also drive a raw command without constructing an `Agent` first:
+
+```rust,no_run
+# fn main() -> zerostack_client_sdk::Result<()> {
+# let command = zerostack_client_sdk::Command::from_program("/usr/bin/zerostack");
+let outcome = zerostack_client_sdk::Loop::with_command(&command, |attempt| {
+    attempt.output.as_ref().is_some_and(|output| output.success())
+})
+.with_name("my-loop")
+.run("make the check pass")?;
+# let _ = outcome;
+# Ok(())
+# }
+```
+
+`Agent` is `Clone` and serde-serializable. Its serialized form includes the
+command, name, run options and checkpoint settings, but not the child
+environment (the same redaction `Command` already applies), and secret argument
+values are redacted too. Re-supply credentials after deserializing. `Copy` is
+not possible because the command and name own data.
+
+For "no validation" loops, `Loop::without_check(agent)` and
+`Loop::with_command_without_check(&command)` are shorthands: an attempt passes
+only when the child exits 0, so I/O, process, timeout and non-zero-exit failures
+are still retried and reported. `Agent::run_loop_without_check` wraps the same
+behaviour.
+
+`Agent` and `Loop` also run through a `Fleet`:
+
+* `Agent::run_in_fleet(&mut fleet, prompt)` or `Fleet::run_agent(&agent, prompt)`.
+* `Fleet::spawn_agent` + `Fleet::wait_agent` if you want to keep the fleet
+  snapshot and collect the result separately.
+* `Loop::run_in_fleet` / `resume_in_fleet` spawn each attempt through the fleet
+  and remove it after collecting output; checkpointing stays in the loop.
+* Async: `AsyncAgent::run_in_fleet`, `AsyncFleet::run_agent`, and
+  `AsyncLoop::run_in_fleet`.
 
 ## Sessions and conversations
 

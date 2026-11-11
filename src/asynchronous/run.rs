@@ -38,7 +38,25 @@ impl AsyncRun {
         prompt: &str,
         options: &RunOptions,
     ) -> Result<PrintOutput> {
-        let (output, _, _) = Self::run_print(command, prompt, options, false).await?;
+        let (output, _, _) = Self::run_print(command, prompt, options, false, true).await?;
+        Ok(output)
+    }
+
+    /// Run `prompt` and return the response even when the child exits non-zero.
+    ///
+    /// A non-zero exit is reported through [`PrintOutput::code`] instead of
+    /// [`Error::Exit`].
+    pub async fn print_allow_failure(command: &Command, prompt: &str) -> Result<PrintOutput> {
+        Self::print_allow_failure_with_options(command, prompt, &RunOptions::default()).await
+    }
+
+    /// [`AsyncRun::print_allow_failure`] with full per-run options.
+    pub async fn print_allow_failure_with_options(
+        command: &Command,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<PrintOutput> {
+        let (output, _, _) = Self::run_print(command, prompt, options, false, false).await?;
         Ok(output)
     }
 
@@ -57,12 +75,66 @@ impl AsyncRun {
         options: &RunOptions,
     ) -> Result<SessionOutput> {
         let (output, session, session_name) =
-            Self::run_print(command, prompt, options, true).await?;
+            Self::run_print(command, prompt, options, true, true).await?;
         Ok(SessionOutput {
             output,
             session,
             session_name,
         })
+    }
+
+    /// [`AsyncRun::print_session`] that reports a non-zero exit in the output
+    /// instead of returning [`Error::Exit`].
+    pub async fn print_session_allow_failure(
+        command: &Command,
+        prompt: &str,
+    ) -> Result<SessionOutput> {
+        Self::print_session_allow_failure_with_options(command, prompt, &RunOptions::default())
+            .await
+    }
+
+    /// [`AsyncRun::print_session_allow_failure`] with full per-run options.
+    pub async fn print_session_allow_failure_with_options(
+        command: &Command,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<SessionOutput> {
+        let (output, session, session_name) =
+            Self::run_print(command, prompt, options, true, false).await?;
+        Ok(SessionOutput {
+            output,
+            session,
+            session_name,
+        })
+    }
+
+    /// Continue a loaded session and return both the response and its updated
+    /// record.
+    pub async fn print_session_continuing(
+        command: &Command,
+        session: &SessionRecord,
+        prompt: &str,
+    ) -> Result<SessionOutput> {
+        Self::print_session_continuing_with_options(
+            command,
+            session,
+            prompt,
+            &RunOptions::default(),
+        )
+        .await
+    }
+
+    /// [`AsyncRun::print_session_continuing`] with full per-run options.
+    pub async fn print_session_continuing_with_options(
+        command: &Command,
+        session: &SessionRecord,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<SessionOutput> {
+        let command = command.clone().resume_session(session);
+        let mut options = options.clone();
+        options.spawn.session_name = None;
+        Self::print_session_with_options(&command, prompt, &options).await
     }
 
     /// Run a shell command through zerostack's `!<cmd>` path.
@@ -106,6 +178,7 @@ impl AsyncRun {
         prompt: &str,
         options: &RunOptions,
         want_session: bool,
+        fail_on_exit: bool,
     ) -> Result<(PrintOutput, Option<SessionRecord>, Option<String>)> {
         let command = command.clone().print().message(prompt);
         let mut spawn = options.spawn.clone();
@@ -189,7 +262,7 @@ impl AsyncRun {
 
         let mut instance = AsyncInstance::spawn(&command, spawn).await?;
         let (status, output) = instance.wait_output(Some(options.timeout)).await?;
-        if !status.success {
+        if fail_on_exit && !status.success {
             return Err(Error::Exit {
                 code: status.code,
                 stderr_tail: tail(&output.stderr),

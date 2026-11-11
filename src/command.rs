@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
-use crate::{Binary, Capabilities, Error, Result};
+use crate::{Binary, Capabilities, Error, Result, SessionRecord};
 
 /// How zerostack runs. Only one mode may be selected; setting a mode replaces
 /// the previous one, so an impossible combination cannot be built.
@@ -287,6 +287,14 @@ fn require_value_arg<'a>(
         ));
     }
     Ok(arg)
+}
+
+fn adjust_index(index: &mut Option<usize>, removed: usize) {
+    match *index {
+        Some(value) if value > removed => *index = Some(value - 1),
+        Some(value) if value == removed => *index = None,
+        _ => {}
+    }
 }
 
 fn is_permission_flag(value: &OsStr) -> bool {
@@ -697,8 +705,11 @@ impl Command {
 
     /// `--session <ID-PREFIX>`.
     ///
-    /// Single-valued: a later call replaces the earlier session.
+    /// Single-valued: a later call replaces the earlier session. Setting an
+    /// explicit session also drops `--continue`, because the two select
+    /// different continuation targets.
     pub fn session(mut self, id_prefix: impl AsRef<OsStr>) -> Self {
+        self.drop_continue();
         let value = id_prefix.as_ref().to_os_string();
         if let Some(index) = self.session_index
             && let Some(arg) = self.args.get_mut(index)
@@ -711,11 +722,37 @@ impl Command {
         self
     }
 
+    fn drop_continue(&mut self) {
+        let mut index = 0;
+        while index < self.args.len() {
+            if self.args[index].kind == ArgKind::Flag
+                && self.args[index].text == OsStr::new("--continue")
+            {
+                self.args.remove(index);
+                adjust_index(&mut self.permission_index, index);
+                adjust_index(&mut self.name_index, index);
+                adjust_index(&mut self.session_index, index);
+                adjust_index(&mut self.status_socket_index, index);
+                adjust_index(&mut self.tools_value, index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     /// The `--session` value currently configured, if any.
     pub fn session_value(&self) -> Option<&OsStr> {
         self.session_index
             .and_then(|index| self.args.get(index))
             .map(|arg| arg.text.as_os_str())
+    }
+
+    /// Resume the session described by `session`.
+    ///
+    /// Equivalent to `command.session(&session.id)`, but makes "continue the
+    /// record I just loaded" explicit at call sites.
+    pub fn resume_session(self, session: &SessionRecord) -> Self {
+        self.session(&session.id)
     }
 
     /// `-c/--continue`.
@@ -1319,6 +1356,18 @@ mod tests {
                 .contains(&OsString::from("--api-key=sk-or-v1-DEADBEEF"))
         );
         assert!(c.redacted_argv().contains(&"--api-key=***".to_string()));
+    }
+
+    #[test]
+    fn setting_a_session_drops_continue() {
+        let c = cmd().print().continue_last().session("abc").name("n");
+        assert!(!c.has_flag("--continue"));
+        assert_eq!(c.session_value(), Some(OsStr::new("abc")));
+        assert_eq!(c.name_value(), Some(OsStr::new("n")));
+        let argv = c.redacted_argv();
+        assert!(!argv.iter().any(|arg| arg == "--continue"), "{argv:?}");
+        assert!(argv.contains(&"--session=abc".to_string()), "{argv:?}");
+        assert!(argv.contains(&"--name=n".to_string()), "{argv:?}");
     }
 
     #[test]

@@ -459,54 +459,9 @@ impl SessionStore {
     /// expanded against the child's `HOME`, and any resulting relative path is
     /// resolved against the child's working directory.
     pub fn for_command(command: &Command) -> Self {
-        let explicit = |name: &str| child_env(command, name).map(OsStr::to_os_string);
-        let inherited = |name: &str| {
-            if command.clears_env() {
-                None
-            } else {
-                std::env::var_os(name)
-            }
-        };
-        let effective = |name: &str| explicit(name).or_else(|| inherited(name));
-        // Relative paths the child resolves against its working directory must
-        // be resolved the same way here.
-        let anchor = |path: PathBuf| -> PathBuf {
-            match (command.working_dir(), path.is_relative()) {
-                (Some(cwd), true) => cwd.join(path),
-                _ => path,
-            }
-        };
-
-        if let Some(value) = effective("ZS_DATA_DIR") {
-            let home = effective("HOME")
-                .filter(|home| !home.is_empty())
-                .map(PathBuf::from)
-                .or_else(dirs::home_dir);
-            let data = expand_tilde_with_home(PathBuf::from(value), home);
-            return Self {
-                dir: anchor(data).join("sessions"),
-            };
+        Self {
+            dir: data_dir_for_command(command).join("sessions"),
         }
-        if let Some(xdg) = effective("XDG_DATA_HOME")
-            && !xdg.is_empty()
-        {
-            // `dirs` only honours an absolute XDG_DATA_HOME; a relative one is
-            // ignored and the HOME fallback below applies, exactly as it does
-            // for the child.
-            let xdg = PathBuf::from(xdg);
-            if xdg.is_absolute() {
-                return Self {
-                    dir: xdg.join("zerostack/sessions"),
-                };
-            }
-        }
-        #[cfg(unix)]
-        if let Some(home) = effective("HOME").filter(|home| !home.is_empty()) {
-            return Self {
-                dir: anchor(data_dir_from_home(PathBuf::from(home))).join("sessions"),
-            };
-        }
-        Self::discover()
     }
 
     /// Use `<data_dir>/sessions` explicitly (not `<data_dir>` itself).
@@ -541,6 +496,29 @@ impl SessionStore {
         let path = self.session_path(id)?;
         let json = std::fs::read_to_string(&path)?;
         parse_session(&path, &json)
+    }
+
+    /// Load a session by exact id, or resolve an id prefix/name when no exact
+    /// id exists.
+    ///
+    /// This is the convenience form for "continue from whatever the user
+    /// named": [`SessionStore::load`] stays exact-id only, while this accepts
+    /// the same values as `zerostack --session`.
+    pub fn load_matching(&self, id_or_name: &str) -> Result<Option<SessionRecord>> {
+        self.resolve(id_or_name)
+    }
+
+    /// The most recently modified readable session.
+    ///
+    /// Mirrors `zerostack --continue`: the newest file wins, and a corrupt
+    /// newest file does not fall back to an older one.
+    pub fn latest(&self) -> Result<Option<SessionRecord>> {
+        let mut files = self.session_files()?;
+        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+        let Some((_, path)) = files.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(self.read_skipping_bad(&path))
     }
 
     /// Sessions ordered newest first by file mtime.
@@ -703,12 +681,7 @@ impl SessionStore {
     /// This mirrors zerostack's `--continue` lookup, which takes the newest
     /// file and does not fall back to an older one when it cannot be parsed.
     pub(crate) fn newest_session_id(&self) -> Result<Option<String>> {
-        let mut files = self.session_files()?;
-        files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
-        let Some((_, path)) = files.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(self.read_skipping_bad(&path).map(|session| session.id))
+        Ok(self.latest()?.map(|session| session.id))
     }
 
     fn session_files(&self) -> Result<Vec<(std::time::SystemTime, PathBuf)>> {
@@ -758,8 +731,57 @@ pub(crate) fn parse_session_lossy(path: &Path, json: &str) -> Option<SessionReco
     }
 }
 
+/// Resolve the data directory a child [`Command`] will use.
+///
+/// This is the parent of [`SessionStore::for_command`] and the root other
+/// SDK-owned state (such as agent checkpoints) is stored under.
+pub(crate) fn data_dir_for_command(command: &Command) -> PathBuf {
+    let explicit = |name: &str| child_env(command, name).map(OsStr::to_os_string);
+    let inherited = |name: &str| {
+        if command.clears_env() {
+            None
+        } else {
+            std::env::var_os(name)
+        }
+    };
+    let effective = |name: &str| explicit(name).or_else(|| inherited(name));
+    // Relative paths the child resolves against its working directory must be
+    // resolved the same way here.
+    let anchor = |path: PathBuf| -> PathBuf {
+        match (command.working_dir(), path.is_relative()) {
+            (Some(cwd), true) => cwd.join(path),
+            _ => path,
+        }
+    };
+
+    if let Some(value) = effective("ZS_DATA_DIR") {
+        let home = effective("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir);
+        let data = expand_tilde_with_home(PathBuf::from(value), home);
+        return anchor(data);
+    }
+    if let Some(xdg) = effective("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        // `dirs` only honours an absolute XDG_DATA_HOME; a relative one is
+        // ignored and the HOME fallback below applies, exactly as it does
+        // for the child.
+        let xdg = PathBuf::from(xdg);
+        if xdg.is_absolute() {
+            return xdg.join("zerostack");
+        }
+    }
+    #[cfg(unix)]
+    if let Some(home) = effective("HOME").filter(|home| !home.is_empty()) {
+        return anchor(data_dir_from_home(PathBuf::from(home)));
+    }
+    data_dir()
+}
+
 /// The data directory zerostack resolves, mirroring `session::storage::data_dir`.
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     // zerostack treats any `ZS_DATA_DIR`, including an empty one, as the data
     // directory (an empty value means the current directory).
     if let Some(raw) = std::env::var_os("ZS_DATA_DIR") {
