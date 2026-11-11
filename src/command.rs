@@ -885,6 +885,23 @@ impl Command {
         }
     }
 
+    /// Async form of [`Command::check`].
+    #[cfg(feature = "async")]
+    pub async fn check_async(&self, binary: &Binary) -> Result<()> {
+        self.validate()?;
+        let capabilities = binary.capabilities_async().await?;
+        self.check_capabilities(capabilities)
+    }
+
+    /// Async form of [`Command::check_binary`].
+    #[cfg(feature = "async")]
+    pub async fn check_binary_async(&self) -> Result<()> {
+        match &self.binary {
+            Some(binary) => self.check_async(binary).await,
+            None => self.check_async(&Binary::at(self.program())).await,
+        }
+    }
+
     /// [`Command::check`] against already-probed capabilities.
     pub fn check_capabilities(&self, capabilities: &Capabilities) -> Result<()> {
         self.validate()?;

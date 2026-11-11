@@ -104,7 +104,7 @@ impl OutputObserver {
         Self(Arc::new(observer))
     }
 
-    fn call(&self, event: &OutputEvent) {
+    pub(crate) fn call(&self, event: &OutputEvent) {
         (self.0)(event.clone());
     }
 }
@@ -269,7 +269,7 @@ pub struct ExitStatus {
 }
 
 impl ExitStatus {
-    fn from_std(status: std::process::ExitStatus) -> Self {
+    pub(crate) fn from_std(status: std::process::ExitStatus) -> Self {
         #[cfg(unix)]
         let signal = {
             use std::os::unix::process::ExitStatusExt;
@@ -692,11 +692,16 @@ impl Drop for Instance {
 }
 
 #[cfg(unix)]
-fn kill_group(pid: u32, signal: i32) -> bool {
+pub(crate) fn kill_group(pid: u32, signal: i32) -> bool {
     unsafe { libc::kill(-(pid as libc::pid_t), signal) == 0 }
 }
 
-fn absolute_socket_path(path: &Path) -> PathBuf {
+#[cfg(not(unix))]
+pub(crate) fn kill_group(_pid: u32, _signal: i32) -> bool {
+    false
+}
+
+pub(crate) fn absolute_socket_path(path: &Path) -> PathBuf {
     if path.is_relative() {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
@@ -790,7 +795,7 @@ fn read_capped(path: &Path, cap: usize) -> (String, bool) {
     (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
-fn decode_utf8(pending: &mut Vec<u8>, flush: bool) -> Option<String> {
+pub(crate) fn decode_utf8(pending: &mut Vec<u8>, flush: bool) -> Option<String> {
     let mut text = String::new();
     loop {
         match std::str::from_utf8(pending) {

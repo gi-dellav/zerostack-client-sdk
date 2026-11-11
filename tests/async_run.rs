@@ -1,0 +1,137 @@
+#![cfg(feature = "async")]
+
+//! Async one-shot runs, sessions, and conversations.
+
+mod support;
+
+use std::time::Duration;
+
+use zerostack_client_sdk::{
+    AsyncConversation, AsyncRun, Command, Error, PermissionMode, RunOptions,
+};
+
+fn stub_command(dir: &std::path::Path, body: &str) -> Command {
+    let binary = support::stub_with_version(dir, "zerostack", body);
+    Command::new(&binary).permission(PermissionMode::ReadOnly)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_returns_stdout_as_the_response() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), r#"echo "the answer""#);
+
+    let out = AsyncRun::print(&command, "a prompt with spaces")
+        .await
+        .unwrap();
+    assert_eq!(out.text, "the answer");
+    assert_eq!(out.stdout, "the answer\n");
+    assert_eq!(out.code, Some(0));
+    assert!(!out.truncated);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_reports_a_non_zero_exit_with_the_stderr_tail() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "echo boom >&2\nexit 7");
+
+    let err = AsyncRun::print(&command, "p").await.unwrap_err();
+    match err {
+        Error::Exit { code, stderr_tail } => {
+            assert_eq!(code, Some(7));
+            assert!(stderr_tail.contains("boom"), "{stderr_tail}");
+        }
+        other => panic!("expected Exit, got {other}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_times_out_and_kills_the_child() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "exec sleep 10");
+    let err = AsyncRun::print_with_timeout(&command, "p", Duration::from_millis(150))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_reads_print_config_output() {
+    let dir = support::temp_dir();
+    let command = stub_command(dir.path(), "echo resolved-config");
+
+    let out = AsyncRun::config(&command).await.unwrap();
+    assert_eq!(out.text, "resolved-config");
+}
+
+const SESSION_STUB: &str = r#"name=""
+session=""
+for arg in "$@"; do
+  case "$arg" in
+    --name=*) name="${arg#--name=}";;
+    --session=*) session="${arg#--session=}";;
+    -*) ;;
+  esac
+done
+id="${session:-sess-1}"
+mkdir -p "$ZS_DATA_DIR/sessions"
+cat > "$ZS_DATA_DIR/sessions/$id.json" <<SESSION_EOF
+{"id":"$id","name":"$name","messages":[{"role":"assistant","content":"ok"}],"total_input_tokens":2,"total_output_tokens":3,"total_cost":0.5}
+SESSION_EOF
+echo "session=${session:-none} name=$name""#;
+
+fn session_command(dir: &std::path::Path) -> Command {
+    let binary = support::stub_with_version(dir, "zerostack-session", SESSION_STUB);
+    Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.join("data"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_session_returns_the_named_session_record() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path());
+
+    let out = AsyncRun::print_session(&command, "remember this")
+        .await
+        .unwrap();
+    let name = out.session_name.clone().expect("auto-generated name");
+    assert!(name.starts_with("run-"), "{name}");
+    let session = out.session.expect("session file found");
+    assert_eq!(session.name, name);
+    assert_eq!(session.messages[0].role, "assistant");
+    assert_eq!(session.total_tokens(), 5);
+    assert_eq!(session.total_cost, 0.5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_session_with_a_reused_name_returns_the_new_session() {
+    let dir = support::temp_dir();
+    support::write(
+        dir.path().join("data/sessions/old.json"),
+        r#"{"id": "old-session", "name": "reused", "updated_at": "2026-01-01T00:00:00+00:00"}"#,
+    );
+    let command = session_command(dir.path());
+    let options = RunOptions::default().session_name("reused");
+
+    let out = AsyncRun::print_session_with_options(&command, "p", &options)
+        .await
+        .unwrap();
+    assert_eq!(out.session.unwrap().id, "sess-1");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_keeps_the_session_across_turns() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path());
+    let mut conversation = AsyncConversation::new(&command).unwrap();
+
+    let first = conversation.send("one").await.unwrap();
+    assert_eq!(first.session.unwrap().id, "sess-1");
+    assert_eq!(conversation.session_id(), Some("sess-1"));
+
+    let second = conversation.send("two").await.unwrap();
+    assert_eq!(second.session.unwrap().id, "sess-1");
+    assert_eq!(conversation.session_id(), Some("sess-1"));
+    assert!(second.output.text.contains("session=sess-1"));
+    assert_eq!(conversation.last_session().unwrap().id, "sess-1");
+}

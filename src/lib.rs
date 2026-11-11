@@ -31,8 +31,18 @@
 //!
 //! The SDK requires zerostack >= [`MIN_ZEROSTACK_VERSION`]. Spawning preflights
 //! validity, the minimum version, and every feature-gated flag in the command.
+//!
+//! Enable the optional `async` feature for a native-Tokio API: `AsyncInstance`,
+//! `AsyncStatusListener`, `AsyncRun`, `AsyncFleet`, `AsyncConversation`, and
+//! `AsyncSessionStore`.
 
 mod error;
+
+#[cfg(feature = "async")]
+pub mod asynchronous;
+
+#[cfg(unix)]
+mod socket;
 
 pub mod binary;
 pub mod command;
@@ -60,3 +70,8 @@ pub use sessions::{
     SessionMessageRecord, SessionRecord, SessionStore, ToolRecord,
 };
 pub use status::{InstanceState, Signal, StatusListener, apply};
+
+#[cfg(feature = "async")]
+pub use asynchronous::{
+    AsyncConversation, AsyncFleet, AsyncInstance, AsyncRun, AsyncSessionStore, AsyncStatusListener,
+};

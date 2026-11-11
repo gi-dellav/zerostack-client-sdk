@@ -191,6 +191,56 @@ impl Binary {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+
+    /// Async form of [`Binary::version`].
+    #[cfg(feature = "async")]
+    pub async fn version_async(&self) -> Result<String> {
+        if let Some(version) = self.version.get() {
+            return Ok(version.clone());
+        }
+        let out = self.run_help_flag_async("--version").await?;
+        let version = parse_version(&out)
+            .ok_or_else(|| Error::Protocol(format!("unparsable `--version` output: {out:?}")))?;
+        let _ = self.version.set(version.clone());
+        Ok(version)
+    }
+
+    /// Async form of [`Binary::capabilities`].
+    #[cfg(feature = "async")]
+    pub async fn capabilities_async(&self) -> Result<&Capabilities> {
+        if let Some(caps) = self.caps.get() {
+            return Ok(caps);
+        }
+        let help = self.run_help_flag_async("--help").await?;
+        let mut caps = Capabilities::parse_help(&help);
+        caps.version = self.version_async().await.ok();
+        Ok(self.caps.get_or_init(|| caps))
+    }
+
+    #[cfg(feature = "async")]
+    async fn run_help_flag_async(&self, flag: &str) -> Result<String> {
+        let out = tokio::process::Command::new(&self.path)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Error::BinaryNotFound
+                } else {
+                    Error::Spawn(e)
+                }
+            })?;
+        if !out.status.success() {
+            return Err(Error::Exit {
+                code: out.status.code(),
+                stderr_tail: tail(&String::from_utf8_lossy(&out.stderr)),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 
 impl Capabilities {

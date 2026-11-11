@@ -2,7 +2,8 @@
 
 Rust SDK for managing [`zerostack`](https://github.com/gi-dellav/zerostack) instances (CLI processes):
 build typed command lines, spawn and supervise runs, watch their run state, read the session
-files they leave behind.
+files they leave behind. The default API is synchronous; an optional native-Tokio async API is
+available with the `async` feature.
 
 ## What it does
 
@@ -51,6 +52,47 @@ println!("{session:?}");
 # Ok(())
 # }
 ```
+
+## Async API
+
+Enable the optional feature for a native-Tokio supervision layer:
+
+```toml
+zerostack-client-sdk = { version = "0.1", features = ["async"] }
+```
+
+```rust,no_run
+use zerostack_client_sdk::{AsyncFleet, AsyncRun, Binary, Command, PermissionMode};
+
+# async fn example() -> zerostack_client_sdk::Result<()> {
+let binary = Binary::discover()?;
+let cmd = Command::new(&binary)
+    .permission(PermissionMode::ReadOnly)
+    .name("sdk-async");
+
+let out = AsyncRun::print(&cmd, "summarise this repository").await?;
+println!("{}", out.text);
+
+let mut fleet = AsyncFleet::new(Default::default());
+let id = fleet.spawn(&cmd).await?;
+fleet.wait_all(Some(std::time::Duration::from_secs(300))).await?;
+println!("{:?}", fleet.output(&id).await);
+# Ok(())
+# }
+```
+
+The async types mirror the sync ones: `AsyncInstance`, `AsyncStatusListener`,
+`AsyncSessionStore`, `AsyncRun`, `AsyncConversation`, and `AsyncFleet`. They use
+`tokio::process`, `tokio::net`, `tokio::fs`, and Tokio tasks rather than blocking threads.
+The runtime must have I/O and time drivers enabled (`#[tokio::main]` enables them; explicit
+builders should use `enable_all()`). `Binary::version_async`/`capabilities_async` and
+`Command::check_async`/`check_binary_async` provide async probing and preflight.
+
+Async output and status subscriptions use bounded Tokio channels with the same lossy
+backpressure behaviour as the sync API. The optional `OutputObserver` callback is synchronous
+and runs on a Tokio worker task, so keep it non-blocking. Dropping a running `AsyncInstance`
+or `AsyncFleet` is best-effort: it signals the process group, but an async `Drop` cannot wait
+for every descendant to exit.
 
 ## Sessions and conversations
 
@@ -119,8 +161,9 @@ uses zerostack's documented provider environment variables, while
 ## Tests
 
 ```sh
-cargo test          # hermetic: stub binaries + temp dirs, no network, no API key
-cargo clippy --all-targets -- -D warnings
+cargo test                      # hermetic sync suite: stub binaries + temp dirs
+cargo test --features async     # sync + async suites
+cargo clippy --all-targets --features async -- -D warnings
 ```
 
 Tests that need a real `zerostack` binary (capability probing, a provider-free `!cmd` run, and

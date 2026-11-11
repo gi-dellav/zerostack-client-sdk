@@ -34,7 +34,7 @@ pub struct PrintOutput {
 }
 
 impl PrintOutput {
-    fn from_parts(status: crate::ExitStatus, output: Output) -> Self {
+    pub(crate) fn from_parts(status: crate::ExitStatus, output: Output) -> Self {
         Self {
             text: output.stdout.trim_end().to_string(),
             stdout: output.stdout,
@@ -342,7 +342,7 @@ impl Run {
     }
 }
 
-fn tail(s: &str) -> String {
+pub(crate) fn tail(s: &str) -> String {
     const MAX: usize = 2000;
     let trimmed = s.trim_end();
     if trimmed.len() <= MAX {

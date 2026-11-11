@@ -526,7 +526,7 @@ impl SessionStore {
         &self.dir
     }
 
-    fn session_path(&self, id: &str) -> Result<PathBuf> {
+    pub(crate) fn session_path(&self, id: &str) -> Result<PathBuf> {
         let invalid = id.is_empty()
             || id == "."
             || id == ".."
@@ -550,9 +550,7 @@ impl SessionStore {
     pub fn load(&self, id: &str) -> Result<SessionRecord> {
         let path = self.session_path(id)?;
         let json = std::fs::read_to_string(&path)?;
-        serde_json::from_str(&json).map_err(|e| {
-            crate::Error::Protocol(format!("session {} is unreadable: {e}", path.display()))
-        })
+        parse_session(&path, &json)
     }
 
     /// Sessions ordered newest first by file mtime.
@@ -745,12 +743,21 @@ impl SessionStore {
                 return None;
             }
         };
-        match serde_json::from_str(&json) {
-            Ok(record) => Some(record),
-            Err(e) => {
-                log::warn!("skipping {}: {e}", path.display());
-                None
-            }
+        parse_session_lossy(path, &json)
+    }
+}
+
+pub(crate) fn parse_session(path: &Path, json: &str) -> Result<SessionRecord> {
+    serde_json::from_str(json)
+        .map_err(|e| Error::Protocol(format!("session {} is unreadable: {e}", path.display())))
+}
+
+pub(crate) fn parse_session_lossy(path: &Path, json: &str) -> Option<SessionRecord> {
+    match serde_json::from_str(json) {
+        Ok(record) => Some(record),
+        Err(e) => {
+            log::warn!("skipping {}: {e}", path.display());
+            None
         }
     }
 }
