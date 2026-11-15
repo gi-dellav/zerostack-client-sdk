@@ -403,7 +403,7 @@ impl AsyncAgent {
         session_name: Option<&str>,
     ) -> Result<AgentExecution> {
         let mut command = self.agent.command().clone();
-        let mut options = self.agent.options().clone();
+        let mut options = self.agent.execution_options();
         if let Some(previous) = previous {
             command = command.resume_session(previous);
         }

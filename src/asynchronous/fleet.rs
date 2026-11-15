@@ -73,20 +73,26 @@ impl AsyncFleet {
     ///
     /// Waits asynchronously while `max_parallel` instances are already alive.
     pub async fn spawn(&mut self, command: &Command) -> Result<InstanceId> {
-        self.spawn_with_state(command, None).await
+        self.spawn_with_state(command, None, None).await
     }
 
     async fn spawn_with_state(
         &mut self,
         command: &Command,
         agent_run: Option<AgentFleetRun>,
+        sessions_hint: Option<AsyncSessionStore>,
     ) -> Result<InstanceId> {
         self.make_room().await?;
         let id = InstanceId::new();
-        let sessions = match &self.session_store {
-            Some(store) => store.clone(),
-            None => AsyncSessionStore::for_command(command),
-        };
+        // An explicit fleet store applies to every instance; otherwise an
+        // agent run keeps its own configured store before falling back to the
+        // command's child environment.
+        let sessions = self
+            .session_store
+            .clone()
+            .or(sessions_hint)
+            .or_else(|| agent_run.as_ref().map(|run| run.agent.sessions()))
+            .unwrap_or_else(|| AsyncSessionStore::for_command(command));
         let mut opts = SpawnOptions {
             capture: self.opts.capture.clone(),
             termination_grace: self.opts.termination_grace,
@@ -156,7 +162,7 @@ impl AsyncFleet {
             previous: previous.clone(),
             prompt: prompt.to_string(),
         };
-        match self.spawn_with_state(&command, Some(state)).await {
+        match self.spawn_with_state(&command, Some(state), None).await {
             Ok(id) => Ok(id),
             Err(error) => {
                 if agent.checkpoints_enabled() {
@@ -282,7 +288,9 @@ impl AsyncFleet {
         previous: Option<&SessionRecord>,
     ) -> Result<AgentExecution> {
         let command = agent.command_for_attempt(prompt, previous);
-        let id = self.spawn(&command).await?;
+        let id = self
+            .spawn_with_state(&command, None, Some(agent.sessions()))
+            .await?;
         let position = match self
             .entries
             .iter()

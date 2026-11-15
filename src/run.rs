@@ -542,6 +542,32 @@ mod tests {
     }
 
     #[test]
+    fn tail_leaves_short_text_alone_except_for_trailing_whitespace() {
+        assert_eq!(tail("short"), "short");
+        assert_eq!(tail("  padded  \n"), "  padded");
+        assert_eq!(tail(""), "");
+    }
+
+    #[test]
+    fn from_parts_preserves_truncation() {
+        let output = PrintOutput::from_parts(
+            crate::instance::ExitStatus {
+                code: Some(3),
+                success: false,
+                signal: None,
+            },
+            Output {
+                stdout: "abcdef".into(),
+                stderr: "err".into(),
+                truncated: true,
+            },
+        );
+        assert_eq!(output.code, Some(3));
+        assert!(output.truncated);
+        assert_eq!(output.text, "abcdef");
+    }
+
+    #[test]
     fn default_run_options_keep_the_old_caps() {
         let options = RunOptions::default();
         assert_eq!(options.timeout, DEFAULT_TIMEOUT);

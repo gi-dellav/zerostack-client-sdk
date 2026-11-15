@@ -677,11 +677,10 @@ impl Agent {
         self.run_once(prompt, previous, attempt, Some(checkpoint.id.clone()))
     }
 
-    /// Resume from the newest checkpoint.
+    /// Resume from the newest checkpoint for this agent.
     pub fn resume_latest(&self, prompt: &str) -> Result<AgentOutput> {
         let checkpoint = self
-            .checkpoint_store()
-            .latest()?
+            .latest_checkpoint()?
             .ok_or_else(|| Error::InvalidArgs("no checkpoints to resume".into()))?;
         self.resume(&checkpoint, prompt)
     }
@@ -753,6 +752,19 @@ impl Agent {
             ));
         }
         Ok(())
+    }
+
+    /// Per-run options with this agent's explicit session store filled in.
+    ///
+    /// A store already present in [`RunOptions`] is kept; otherwise the
+    /// agent's [`Agent::with_session_store`] value is used. The resulting
+    /// options are shared by the sync and async execution paths.
+    pub(crate) fn execution_options(&self) -> RunOptions {
+        let mut options = self.options.clone();
+        if options.session_store.is_none() {
+            options.session_store = self.session_store.clone();
+        }
+        options
     }
 
     pub(crate) fn ensure_checkpoint_belongs_to_agent(
@@ -922,10 +934,7 @@ impl Agent {
         session_name: Option<&str>,
     ) -> Result<AgentExecution> {
         let mut command = self.command.clone();
-        let mut options = self.options.clone();
-        if options.session_store.is_none() {
-            options.session_store = self.session_store.clone();
-        }
+        let mut options = self.execution_options();
         if let Some(previous) = previous {
             command = command.resume_session(previous);
         }
@@ -1099,5 +1108,95 @@ mod tests {
         let store = AgentCheckpoints::at("/tmp/agent-checkpoints");
         let err = store.load("../escape").unwrap_err();
         assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
+    }
+
+    #[test]
+    fn usage_delta_handles_missing_snapshots_and_regressions() {
+        let zero = Usage::delta(None, None);
+        assert!(zero.is_zero());
+        assert_eq!(zero.total_tokens(), 0);
+
+        let after = SessionRecord {
+            total_input_tokens: 5,
+            total_output_tokens: 3,
+            total_cost: 0.5,
+            ..SessionRecord::default()
+        };
+        let usage = Usage::delta(None, Some(&after));
+        assert_eq!(usage.input_tokens, 5);
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.total_tokens(), 8);
+        assert!((usage.cost_usd - 0.5).abs() < f64::EPSILON);
+
+        let before = SessionRecord {
+            total_input_tokens: 9,
+            total_output_tokens: 9,
+            total_cost: 1.0,
+            ..SessionRecord::default()
+        };
+        let regression = Usage::delta(Some(&before), Some(&after));
+        assert!(
+            regression.is_zero(),
+            "regressions must clamp to zero: {regression:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_history_skips_corrupt_files_and_clear_leaves_other_files() {
+        let dir = std::env::temp_dir().join(format!("zs-agent-cp-{}", InstanceId::new()));
+        let store = AgentCheckpoints::at(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.json"), "{ not json").unwrap();
+        std::fs::write(dir.join("notes.txt"), "keep me").unwrap();
+
+        assert!(store.history().unwrap().is_empty());
+
+        let agent = Agent::new(&Command::from_program("/usr/bin/zerostack"));
+        let checkpoint = agent.make_checkpoint(
+            AgentCheckpointStatus::Succeeded,
+            1,
+            None,
+            None,
+            "prompt",
+            None,
+            None,
+            None,
+        );
+        store.save(&checkpoint).unwrap();
+        assert_eq!(store.latest().unwrap().unwrap().id, checkpoint.id);
+
+        store.clear().unwrap();
+        assert!(store.history().unwrap().is_empty());
+        assert!(dir.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_load_rejects_a_mismatched_id_and_delete_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("zs-agent-cp-{}", InstanceId::new()));
+        let store = AgentCheckpoints::at(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("one.json"),
+            r#"{"version":1,"id":"other","parent_id":null,"agent":"a","status":"succeeded","attempt":1,"session_id":null,"session_name":null,"prompt":null,"text":null,"usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"cache_creation_input_tokens":0,"cost_usd":0.0},"exit_code":null,"error":null,"checked":null,"created_at":{"secs_since_epoch":0,"nanos_since_epoch":0},"updated_at":{"secs_since_epoch":0,"nanos_since_epoch":0}}"#,
+        )
+        .unwrap();
+
+        let err = store.load("one").unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err}");
+        store.delete("missing").unwrap();
+        let err = store.delete("../escape").unwrap_err();
+        assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_agent_names_are_hashed_to_a_safe_key() {
+        let long = "a".repeat(65);
+        let key = agent_key(&long);
+        assert!(key.starts_with("agent-"), "{key}");
+        assert!(key.len() <= 64, "{key}");
+        assert!(crate::path::is_safe_component(&key));
+        assert_eq!(key, agent_key(&long));
     }
 }

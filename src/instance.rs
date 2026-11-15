@@ -1397,4 +1397,52 @@ mod tests {
         );
         assert!(pending.is_empty());
     }
+
+    #[test]
+    fn utf8_decoder_preserves_valid_text_around_invalid_bytes() {
+        let mut pending = vec![b'a', 0xFF, b'b'];
+        assert_eq!(
+            decode_utf8(&mut pending, false).as_deref(),
+            Some("a\u{FFFD}b")
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn read_capped_limits_and_flags_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.txt");
+        std::fs::write(&path, "abcdefghij").unwrap();
+
+        assert_eq!(
+            read_capped(&path, 4),
+            ("abcd".to_string(), true),
+            "the cap truncates the in-memory copy"
+        );
+        assert_eq!(read_capped(&path, 100), ("abcdefghij".to_string(), false));
+        assert_eq!(
+            read_capped(&dir.path().join("missing"), 10),
+            (String::new(), false)
+        );
+    }
+
+    #[test]
+    fn absolute_socket_paths_are_resolved_against_the_sdk_cwd() {
+        let relative = absolute_socket_path(Path::new("run.sock"));
+        assert!(relative.is_absolute(), "{}", relative.display());
+        assert!(relative.ends_with("run.sock"));
+        assert_eq!(
+            absolute_socket_path(Path::new("/tmp/run.sock")),
+            PathBuf::from("/tmp/run.sock")
+        );
+    }
+
+    #[test]
+    fn output_text_trims_only_the_end() {
+        let output = Output {
+            stdout: "  answer \n\n".into(),
+            ..Output::default()
+        };
+        assert_eq!(output.text(), "  answer");
+    }
 }

@@ -102,3 +102,50 @@ async fn binary_capabilities_can_be_probed_asynchronously() {
     let command = Command::new(&binary).print().message("go");
     command.check_binary_async().await.unwrap();
 }
+
+#[derive(Debug)]
+struct AcceptAnyId;
+
+impl zerostack_client_sdk::sessions::SessionSource for AcceptAnyId {
+    fn load(
+        &self,
+        id: &str,
+    ) -> zerostack_client_sdk::Result<zerostack_client_sdk::sessions::SessionRecord> {
+        let mut record = zerostack_client_sdk::sessions::SessionRecord::default();
+        record.id = id.to_string();
+        Ok(record)
+    }
+
+    fn list(
+        &self,
+    ) -> zerostack_client_sdk::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_custom_sources_also_reject_unsafe_session_ids() {
+    let dir = support::temp_dir();
+    let store =
+        AsyncSessionStore::from_store(zerostack_client_sdk::sessions::SessionStore::with_source(
+            dir.path().join("data"),
+            std::sync::Arc::new(AcceptAnyId),
+        ));
+    assert_eq!(store.load("safe-id").await.unwrap().id, "safe-id");
+    for id in ["../escape", "/etc/passwd", "a/b", "..", "."] {
+        let err = store.load(id).await.unwrap_err();
+        assert!(
+            matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+            "{id:?} was not rejected: {err}"
+        );
+    }
+
+    let err = store
+        .wait_for_id("../escape", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        "{err}"
+    );
+}

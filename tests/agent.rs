@@ -304,6 +304,31 @@ fn loop_without_check_uses_exit_status() {
 }
 
 #[test]
+fn resume_latest_ignores_other_agents_in_a_shared_checkpoint_dir() {
+    let dir = support::temp_dir();
+    let command = command(dir.path(), "zerostack-agent-shared", None);
+    let checkpoints = dir.path().join("shared-checkpoints");
+    let first = Agent::new(&command)
+        .with_name("first-agent")
+        .with_checkpoints(&checkpoints);
+    let second = Agent::new(&command)
+        .with_name("second-agent")
+        .with_checkpoints(&checkpoints);
+
+    first.run("one").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    second.run("two").unwrap();
+
+    let resumed = first.resume_latest("three").unwrap();
+    assert_eq!(resumed.session_id(), Some("sess-1"));
+    assert!(resumed.text.contains("attempt:3"), "{}", resumed.text);
+    assert_eq!(
+        first.latest_checkpoint().unwrap().unwrap().agent,
+        "first-agent"
+    );
+}
+
+#[test]
 fn agent_and_loop_can_run_through_a_fleet() {
     let dir = support::temp_dir();
     let cmd = command(dir.path(), "zerostack-fleet-agent", None);

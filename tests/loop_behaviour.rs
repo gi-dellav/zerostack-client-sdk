@@ -119,6 +119,54 @@ fn resume_from_one_checkpoint_continues_its_attempt_and_session() {
 }
 
 #[test]
+fn loop_checkpoints_chain_each_attempt_to_the_previous_final() {
+    let dir = support::temp_dir();
+    let command = command(dir.path(), "zerostack-loop-chain", 2);
+    let agent = agent(&command, dir.path(), "chain");
+    let outcome = Loop::new(agent.clone(), |attempt| {
+        attempt.output().is_some_and(|output| output.success())
+    })
+    .with_options(LoopOptions::default().max_attempts(2))
+    .run("go")
+    .unwrap();
+    assert!(outcome.passed());
+
+    let history = agent.history().unwrap();
+    let running1 = history
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.attempt == 1 && checkpoint.status == AgentCheckpointStatus::Running
+        })
+        .expect("attempt 1 running checkpoint");
+    let failed1 = history
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.attempt == 1 && checkpoint.status == AgentCheckpointStatus::Failed
+        })
+        .expect("attempt 1 final checkpoint");
+    let running2 = history
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.attempt == 2 && checkpoint.status == AgentCheckpointStatus::Running
+        })
+        .expect("attempt 2 running checkpoint");
+    let succeeded2 = history
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.attempt == 2 && checkpoint.status == AgentCheckpointStatus::Succeeded
+        })
+        .expect("attempt 2 final checkpoint");
+
+    assert_eq!(failed1.parent_id.as_deref(), Some(running1.id.as_str()));
+    assert_eq!(succeeded2.parent_id.as_deref(), Some(running2.id.as_str()));
+    assert_eq!(
+        running2.parent_id.as_deref(),
+        Some(failed1.id.as_str()),
+        "a new attempt must follow the previous attempt's final checkpoint"
+    );
+}
+
+#[test]
 fn resume_without_checkpoints_is_an_invalid_arguments_error() {
     let dir = support::temp_dir();
     let command = command(dir.path(), "zerostack-loop-no-history", 0);

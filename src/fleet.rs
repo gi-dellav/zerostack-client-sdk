@@ -198,19 +198,25 @@ impl Fleet {
     ///
     /// Blocks while `max_parallel` instances are already alive.
     pub fn spawn(&mut self, command: &Command) -> Result<InstanceId> {
-        self.spawn_with_state(command, None)
+        self.spawn_with_state(command, None, None)
     }
 
     fn spawn_with_state(
         &mut self,
         command: &Command,
         agent_run: Option<AgentFleetRun>,
+        sessions_hint: Option<SessionStore>,
     ) -> Result<InstanceId> {
         self.make_room()?;
         let id = InstanceId::new();
+        // An explicit fleet store applies to every instance; otherwise an
+        // agent run keeps its own configured store before falling back to the
+        // command's child environment.
         let sessions = self
             .session_store
             .clone()
+            .or(sessions_hint)
+            .or_else(|| agent_run.as_ref().map(|run| run.agent.sessions()))
             .unwrap_or_else(|| SessionStore::for_command(command));
         let mut opts = SpawnOptions {
             capture: self.opts.capture.clone(),
@@ -295,7 +301,7 @@ impl Fleet {
             previous: previous.clone(),
             prompt: prompt.to_string(),
         };
-        match self.spawn_with_state(&command, Some(state)) {
+        match self.spawn_with_state(&command, Some(state), None) {
             Ok(id) => Ok(id),
             Err(error) => {
                 if agent.checkpoints_enabled() {
@@ -419,7 +425,7 @@ impl Fleet {
         previous: Option<&SessionRecord>,
     ) -> Result<AgentExecution> {
         let command = agent.command_for_attempt(prompt, previous);
-        let id = self.spawn(&command)?;
+        let id = self.spawn_with_state(&command, None, Some(agent.sessions()))?;
         let position = match self
             .entries
             .iter()

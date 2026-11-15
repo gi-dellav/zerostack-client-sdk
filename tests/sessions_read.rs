@@ -385,6 +385,46 @@ fn session_ids_cannot_escape_the_store() {
     );
 }
 
+#[derive(Debug)]
+struct AcceptAnyId;
+
+impl zerostack_client_sdk::sessions::SessionSource for AcceptAnyId {
+    fn load(
+        &self,
+        id: &str,
+    ) -> zerostack_client_sdk::Result<zerostack_client_sdk::sessions::SessionRecord> {
+        let mut record = zerostack_client_sdk::sessions::SessionRecord::default();
+        record.id = id.to_string();
+        Ok(record)
+    }
+
+    fn list(
+        &self,
+    ) -> zerostack_client_sdk::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn custom_sources_also_reject_unsafe_session_ids() {
+    let dir = support::temp_dir();
+    let store =
+        SessionStore::with_source(dir.path().join("data"), std::sync::Arc::new(AcceptAnyId));
+    assert_eq!(store.load("safe-id").unwrap().id, "safe-id");
+    for id in ["../escape", "/etc/passwd", "a/b", "..", "."] {
+        let err = store.load(id).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgs(_)),
+            "{id:?} was not rejected: {err}"
+        );
+    }
+
+    let err = store
+        .wait_for_id("../escape", Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
+}
+
 #[test]
 fn wait_for_name_excluding_ignores_older_matches() {
     let dir = support::temp_dir();

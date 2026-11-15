@@ -319,7 +319,8 @@ impl Loop {
     /// Create a loop around a raw [`Command`], without constructing an
     /// [`Agent`] first.
     ///
-    /// Checkpoints are enabled and named `loop-<id>`; use [`Loop::with_name`]
+    /// Checkpoints are enabled and named `agent-<id>` (the default
+    /// [`Agent`] identity); use [`Loop::with_name`]
     /// when the checkpoint identity must be stable across processes.
     pub fn with_command<F>(command: &Command, check: F) -> Self
     where
@@ -680,6 +681,7 @@ impl Loop {
                         );
                         store.save(&checkpoint)?;
                         attempt_record.checkpoint_id = Some(checkpoint.id.clone());
+                        parent_id = Some(checkpoint.id.clone());
                         last_checkpoint = Some(checkpoint);
                     }
 
@@ -763,6 +765,7 @@ impl Loop {
                         );
                         store.save(&checkpoint)?;
                         attempt_record.checkpoint_id = Some(checkpoint.id.clone());
+                        parent_id = Some(checkpoint.id.clone());
                         last_checkpoint = Some(checkpoint);
                     }
 

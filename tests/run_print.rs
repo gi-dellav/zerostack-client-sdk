@@ -497,6 +497,39 @@ fn print_session_continues_the_most_recent_session() {
 }
 
 #[test]
+fn concurrent_auto_named_runs_find_their_own_sessions() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(
+        dir.path(),
+        "zerostack-auto-concurrent",
+        support::CONCURRENT_SESSION_STUB,
+    );
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"));
+    let barrier = Barrier::new(2);
+
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            Run::print_session(&command, "first").unwrap()
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            Run::print_session(&command, "second").unwrap()
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+
+    assert_ne!(first.session_name, second.session_name);
+    let first_session = first.session.expect("first session");
+    let second_session = second.session.expect("second session");
+    assert_ne!(first_session.id, second_session.id);
+    assert!(first_session.messages[0].content.contains("first"));
+    assert!(second_session.messages[0].content.contains("second"));
+}
+
+#[test]
 fn concurrent_same_name_sessions_are_serialized() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(

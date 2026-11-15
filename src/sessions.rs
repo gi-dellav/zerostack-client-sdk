@@ -586,10 +586,10 @@ impl SessionStore {
     /// The id must be a single filename component; separators, `..`, and
     /// absolute paths are rejected.
     pub fn load(&self, id: &str) -> Result<SessionRecord> {
+        let path = self.session_path(id)?;
         if let Some(source) = &self.source {
             return source.load(id);
         }
-        let path = self.session_path(id)?;
         let json = std::fs::read_to_string(&path)?;
         parse_session(&path, &json)
     }
@@ -1230,5 +1230,90 @@ mod tests {
             expand_tilde_with_home(PathBuf::from("~/x"), None),
             PathBuf::from("~/x")
         );
+    }
+
+    #[test]
+    fn token_totals_saturate() {
+        let record = SessionRecord {
+            total_input_tokens: u64::MAX,
+            total_output_tokens: 10,
+            ..SessionRecord::default()
+        };
+        assert_eq!(record.total_tokens(), u64::MAX);
+    }
+
+    #[test]
+    fn roles_and_prompt_sources_preserve_unknown_wire_values() {
+        let role: MessageRole = serde_json::from_str("\"future_role\"").unwrap();
+        assert_eq!(role, MessageRole::Unknown("future_role".into()));
+        assert_eq!(role, "future_role");
+        assert_eq!(role.to_string(), "future_role");
+        assert_eq!(
+            serde_json::to_string(&role).unwrap(),
+            "\"future_role\"".to_string()
+        );
+
+        let source: PromptSource = serde_json::from_str("\"project\"").unwrap();
+        assert_eq!(source, PromptSource::Unknown("project".into()));
+        assert_eq!(source.to_string(), "project");
+        assert_eq!(
+            serde_json::to_string(&source).unwrap(),
+            "\"project\"".to_string()
+        );
+    }
+
+    #[test]
+    fn unknown_tool_records_are_opaque_and_roundtrip() {
+        let json = r#"{"shape":"future","payload":{"nested":1}}"#;
+        let tool: ToolRecord = serde_json::from_str(json).unwrap();
+        assert!(matches!(tool, ToolRecord::Unknown(_)));
+        assert_eq!(tool.name(), None);
+        assert_eq!(tool.args(), None);
+        assert!(!tool.is_call());
+        assert!(!tool.is_result());
+        assert!(!tool.is_subagent_call());
+
+        let rendered = serde_json::to_string(&tool).unwrap();
+        let back: ToolRecord = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(back, tool);
+    }
+
+    #[derive(Debug)]
+    struct StaticSource(Vec<SessionRecord>);
+
+    impl SessionSource for StaticSource {
+        fn load(&self, id: &str) -> Result<SessionRecord> {
+            self.0
+                .iter()
+                .find(|record| record.id == id)
+                .cloned()
+                .ok_or_else(|| Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, id)))
+        }
+
+        fn list(&self) -> Result<Vec<SessionRecord>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn custom_sources_delegate_latest_and_listing() {
+        let older = SessionRecord {
+            id: "aaa".into(),
+            updated_at: "2024-01-01T00:00:00+00:00".into(),
+            ..SessionRecord::default()
+        };
+        let newer = SessionRecord {
+            id: "bbb".into(),
+            updated_at: "2025-01-01T00:00:00+00:00".into(),
+            ..SessionRecord::default()
+        };
+        let store =
+            SessionStore::with_source("/unused", Arc::new(StaticSource(vec![newer, older])));
+
+        assert!(store.dir().ends_with("sessions"));
+        assert_eq!(store.latest().unwrap().unwrap().id, "bbb");
+        assert_eq!(store.list_recent(1).unwrap()[0].id, "bbb");
+        assert_eq!(store.find_by_prefix("bb").unwrap()[0].id, "bbb");
+        assert_eq!(store.load("aaa").unwrap().id, "aaa");
     }
 }

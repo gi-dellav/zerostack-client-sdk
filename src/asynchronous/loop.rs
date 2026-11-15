@@ -497,6 +497,7 @@ impl AsyncLoop {
                         );
                         self.agent.save_checkpoint_async(checkpoint.clone()).await?;
                         attempt_record.checkpoint_id = Some(checkpoint.id.clone());
+                        parent_id = Some(checkpoint.id.clone());
                         last_checkpoint = Some(checkpoint);
                     }
 
@@ -579,6 +580,7 @@ impl AsyncLoop {
                         );
                         self.agent.save_checkpoint_async(checkpoint.clone()).await?;
                         attempt_record.checkpoint_id = Some(checkpoint.id.clone());
+                        parent_id = Some(checkpoint.id.clone());
                         last_checkpoint = Some(checkpoint);
                     }
 

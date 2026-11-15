@@ -1960,10 +1960,122 @@ mod tests {
     }
 
     #[test]
+    fn remove_flag_keeps_the_remaining_tracked_indexes_valid() {
+        let command = cmd()
+            .print()
+            .name("first")
+            .session("sess")
+            .status_socket("/tmp/status.sock")
+            .tools(["read"])
+            .permission(PermissionMode::ReadOnly)
+            .remove_flag("--name");
+        assert_eq!(command.name_value(), None);
+        assert_eq!(command.session_value(), Some(OsStr::new("sess")));
+        assert_eq!(
+            command.status_socket_value(),
+            Some(OsStr::new("/tmp/status.sock"))
+        );
+        assert!(command.has_flag("--tools"));
+        assert!(command.has_flag("--read-only"));
+
+        let updated = command
+            .name("second")
+            .session("other")
+            .status_socket("/tmp/other.sock")
+            .tools(["write"])
+            .permission(PermissionMode::AcceptAll);
+        let argv = updated.redacted_argv();
+        for expected in [
+            "--name=second",
+            "--session=other",
+            "--status-socket=/tmp/other.sock",
+            "--tools=read,write",
+            "--accept-all",
+        ] {
+            assert!(argv.contains(&expected.to_string()), "{argv:?}");
+        }
+        assert!(!argv.contains(&"--read-only".to_string()), "{argv:?}");
+        for prefix in ["--name=", "--session=", "--status-socket=", "--tools="] {
+            assert_eq!(
+                argv.iter().filter(|arg| arg.starts_with(prefix)).count(),
+                1,
+                "{prefix} must stay single-valued: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_a_permission_flag_frees_the_tracked_slot() {
+        let command = cmd()
+            .print()
+            .permission(PermissionMode::ReadOnly)
+            .remove_flag("--read-only");
+        assert!(!command.has_flag("--read-only"));
+        assert_eq!(
+            command
+                .permission(PermissionMode::Yolo)
+                .redacted_argv()
+                .iter()
+                .filter(|arg| *arg == "--yolo")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn removing_tools_forgets_the_accumulated_list() {
+        let command = cmd()
+            .print()
+            .tools(["read", "write"])
+            .remove_flag("--tools")
+            .tools(["bash"]);
+        assert_eq!(
+            command.redacted_argv(),
+            ["/usr/bin/zerostack", "--print", "--tools=bash"]
+        );
+    }
+
+    #[test]
+    fn has_flag_matches_the_equals_form_without_overmatching() {
+        let command = cmd()
+            .print()
+            .raw_flag("--sandbox-network=false")
+            .raw_value("custom", "x");
+        assert!(command.has_flag("--sandbox-network"));
+        assert!(!command.has_flag("--sandbox"));
+        assert!(command.has_flag("--custom"));
+        assert!(!command.has_flag("--cus"));
+    }
+
+    #[test]
+    fn provider_api_key_variables_match_the_documented_names() {
+        for (provider, variable) in [
+            ("openrouter", "OPENROUTER_API_KEY"),
+            ("OpenAI", "OPENAI_API_KEY"),
+            ("anthropic", "ANTHROPIC_API_KEY"),
+            ("google", "GEMINI_API_KEY"),
+            ("ollama", "OLLAMA_API_KEY"),
+            ("opencode-zen", "OPENCODE_API_KEY"),
+        ] {
+            assert_eq!(provider_api_key_env(provider), Some(variable), "{provider}");
+        }
+        assert_eq!(provider_api_key_env("unknown-provider"), None);
+    }
+
+    #[test]
+    fn custom_modes_and_permissions_accept_a_missing_double_dash() {
+        let command = cmd().custom_mode("acp").custom_permission("my-permission");
+        assert_eq!(command.custom_mode_value(), Some(OsStr::new("--acp")));
+        assert!(command.has_flag("--acp"));
+        assert!(command.has_flag("--my-permission"));
+    }
+
+    #[test]
     fn quoting_survives_spaces_and_quotes() {
         assert_eq!(quote("plain"), "plain");
         assert_eq!(quote("two words"), "'two words'");
         assert_eq!(quote("it's"), r"'it'\''s'");
+        assert_eq!(quote(""), "''");
     }
 
     #[test]

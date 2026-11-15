@@ -10,7 +10,9 @@ use std::time::Duration;
 use zerostack_client_sdk::asynchronous::{AsyncInstance, AsyncSessionStore};
 use zerostack_client_sdk::instance::{SpawnOptions, StdinMode};
 use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
-use zerostack_client_sdk::{AsyncLoop, Client, Command, PermissionMode, RunOptions};
+use zerostack_client_sdk::{
+    AsyncAgent, AsyncFleet, AsyncLoop, Client, Command, PermissionMode, RunOptions,
+};
 
 fn cmd(binary: &zerostack_client_sdk::Binary, dir: &std::path::Path, name: &str) -> Command {
     Command::new(binary)
@@ -111,6 +113,63 @@ async fn async_loop_accepts_an_async_check() {
     .await
     .unwrap();
     assert!(outcome.passed());
+}
+
+#[tokio::test]
+async fn async_agent_uses_its_custom_session_store_for_correlation() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(dir.path(), "async-agent-store", "echo ok");
+    let mut record = SessionRecord::default();
+    record.id = "sess-1".into();
+    record.name = "kept".into();
+    record.updated_at = "2024-01-01T00:00:00+00:00".into();
+    let store = SessionStore::with_source(
+        dir.path().join("data"),
+        Arc::new(MemorySessions(vec![record])),
+    );
+    let command = Command::new(&binary)
+        .print()
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"))
+        .session("sess-1");
+    let agent = zerostack_client_sdk::AsyncAgent::new(&command)
+        .with_name("async-store")
+        .with_session_store(store)
+        .without_checkpoints()
+        .with_options(RunOptions::default().session_timeout(Duration::from_millis(100)));
+
+    let output = agent.run("continue").await.unwrap();
+    assert!(output.success());
+    assert_eq!(output.session_id(), Some("sess-1"));
+}
+
+#[tokio::test]
+async fn async_agent_run_in_fleet_uses_the_agents_custom_session_store() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(dir.path(), "async-fleet-agent-store", "echo ok");
+    let mut record = SessionRecord::default();
+    record.id = "sess-1".into();
+    record.name = "kept".into();
+    record.updated_at = "2024-01-01T00:00:00+00:00".into();
+    let store = SessionStore::with_source(
+        dir.path().join("unused"),
+        Arc::new(MemorySessions(vec![record])),
+    );
+    let command = Command::new(&binary)
+        .print()
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"))
+        .session("sess-1");
+    let agent = AsyncAgent::new(&command)
+        .with_name("async-fleet-agent-store")
+        .with_session_store(store)
+        .without_checkpoints()
+        .with_options(RunOptions::default().session_timeout(Duration::from_millis(100)));
+    let mut fleet = AsyncFleet::new(support::fleet_options(|opts| opts.status_dir = None));
+
+    let output = agent.run_in_fleet(&mut fleet, "continue").await.unwrap();
+    assert!(output.success());
+    assert_eq!(output.session_id(), Some("sess-1"));
 }
 
 #[tokio::test]

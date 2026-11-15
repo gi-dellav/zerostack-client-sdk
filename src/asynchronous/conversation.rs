@@ -139,6 +139,7 @@ impl AsyncConversation {
         }
 
         let mut options = self.options.clone();
+        options.session_store = Some(self.store.store().clone());
         options.spawn.session_name = if self.session_id.is_some() {
             None
         } else {

@@ -191,6 +191,74 @@ fn exit_ok(attempt: &LoopAttempt) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_resume_latest_ignores_other_agents_in_a_shared_checkpoint_dir() {
+    let dir = support::temp_dir();
+    let command = command(dir.path(), "zerostack-async-shared", None);
+    let checkpoints = dir.path().join("shared-checkpoints");
+    let first = AsyncAgent::new(&command)
+        .with_name("first-agent")
+        .with_checkpoints(&checkpoints);
+    let second = AsyncAgent::new(&command)
+        .with_name("second-agent")
+        .with_checkpoints(&checkpoints);
+
+    first.run("one").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    second.run("two").await.unwrap();
+
+    let resumed = first.resume_latest("three").await.unwrap();
+    assert_eq!(resumed.session_id(), Some("sess-1"));
+    assert!(resumed.text.contains("attempt:3"), "{}", resumed.text);
+    assert_eq!(
+        first.latest_checkpoint().await.unwrap().unwrap().agent,
+        "first-agent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_loop_checkpoints_chain_each_attempt_to_the_previous_final() {
+    let dir = support::temp_dir();
+    let command = command(dir.path(), "zerostack-async-chain", 2);
+    let agent = AsyncAgent::new(&command)
+        .with_name("async-chain")
+        .with_checkpoints(dir.path().join("checkpoints"));
+    let outcome = AsyncLoop::new(agent.clone(), |attempt| {
+        attempt.output().is_some_and(|output| output.success())
+    })
+    .with_options(LoopOptions::default().max_attempts(2))
+    .run("go")
+    .await
+    .unwrap();
+    assert!(outcome.passed());
+
+    let history = agent.history().await.unwrap();
+    let running1 = history
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.attempt == 1 && checkpoint.status == AgentCheckpointStatus::Running
+        })
+        .expect("attempt 1 running checkpoint");
+    let failed1 = history
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.attempt == 1 && checkpoint.status == AgentCheckpointStatus::Failed
+        })
+        .expect("attempt 1 final checkpoint");
+    let running2 = history
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.attempt == 2 && checkpoint.status == AgentCheckpointStatus::Running
+        })
+        .expect("attempt 2 running checkpoint");
+    assert_eq!(failed1.parent_id.as_deref(), Some(running1.id.as_str()));
+    assert_eq!(
+        running2.parent_id.as_deref(),
+        Some(failed1.id.as_str()),
+        "a new attempt must follow the previous attempt's final checkpoint"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_agent_constructors_and_accessors_are_available() {
     let dir = support::temp_dir();
     let command = command(dir.path(), "zerostack-async-accessors", 0);

@@ -105,11 +105,11 @@ impl AsyncSessionStore {
 
     /// Load one session by exact id.
     pub async fn load(&self, id: &str) -> Result<SessionRecord> {
+        let path = self.store.session_path(id)?;
         if self.store.has_custom_source() {
             let id = id.to_string();
             return self.blocking(move |store| store.load(&id)).await;
         }
-        let path = self.store.session_path(id)?;
         let json = tokio::fs::read_to_string(&path).await?;
         parse_session(&path, &json)
     }

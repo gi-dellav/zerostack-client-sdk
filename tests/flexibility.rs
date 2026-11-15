@@ -15,7 +15,7 @@ use zerostack_client_sdk::instance::{Capture, Instance, SpawnHook, SpawnOptions,
 use zerostack_client_sdk::r#loop::{Loop, LoopFailure, LoopOptions};
 use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
 use zerostack_client_sdk::{
-    Agent, Binary, Client, Command, PermissionMode, Preflight, Run, RunOptions,
+    Agent, Binary, Client, Command, Fleet, PermissionMode, Preflight, Run, RunOptions,
 };
 
 fn cmd(binary: &Binary, body: &str, dir: &std::path::Path, name: &str) -> Command {
@@ -326,6 +326,37 @@ fn agent_can_write_checkpoints_to_a_custom_store() {
             .all(|checkpoint| checkpoint.agent == "memory-agent")
     );
     assert_eq!(agent.history().unwrap().len(), history.len());
+}
+
+#[test]
+fn agent_run_in_fleet_uses_the_agents_custom_session_store() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(dir.path(), "fleet-agent-store", "echo ok");
+    let mut record = SessionRecord::default();
+    record.id = "sess-1".into();
+    record.name = "kept".into();
+    record.updated_at = "2024-01-01T00:00:00+00:00".into();
+    let store = SessionStore::with_source(
+        dir.path().join("unused"),
+        Arc::new(MemorySessions {
+            records: vec![record],
+        }),
+    );
+    let command = Command::new(&binary)
+        .print()
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"))
+        .session("sess-1");
+    let agent = Agent::new(&command)
+        .with_name("fleet-agent-store")
+        .with_session_store(store)
+        .without_checkpoints()
+        .with_options(RunOptions::default().session_timeout(Duration::from_millis(100)));
+    let mut fleet = Fleet::new(support::fleet_options(|opts| opts.status_dir = None));
+
+    let output = agent.run_in_fleet(&mut fleet, "continue").unwrap();
+    assert!(output.success());
+    assert_eq!(output.session_id(), Some("sess-1"));
 }
 
 #[test]

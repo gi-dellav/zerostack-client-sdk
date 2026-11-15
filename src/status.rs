@@ -528,4 +528,38 @@ mod tests {
             InstanceState::Starting
         );
     }
+
+    #[test]
+    fn parsing_tolerates_surrounding_whitespace_but_not_extra_tokens() {
+        assert_eq!(Signal::parse("  start \r\n"), Signal::Start);
+        assert_eq!(Signal::parse("\tstop\t"), Signal::Stop);
+        assert_eq!(Signal::parse(""), Signal::Unknown(String::new()));
+        assert_eq!(
+            Signal::parse("start trailing"),
+            Signal::Unknown("start trailing".into())
+        );
+        assert_eq!(
+            Signal::Unknown("future".into()).as_wire(),
+            "future",
+            "unknown lines are preserved verbatim"
+        );
+    }
+
+    #[test]
+    fn unknown_or_future_states_leave_the_current_state_alone() {
+        for current in [
+            InstanceState::Starting,
+            InstanceState::Idle,
+            InstanceState::Working,
+            InstanceState::WaitingPermission,
+            InstanceState::Exited,
+        ] {
+            assert_eq!(apply(current, &Signal::State("paused".into())), current);
+            assert_eq!(apply(current, &Signal::Unknown("?".into())), current);
+        }
+        assert_eq!(
+            apply(InstanceState::Idle, &Signal::Blocked("chain".into())),
+            InstanceState::WaitingPermission
+        );
+    }
 }

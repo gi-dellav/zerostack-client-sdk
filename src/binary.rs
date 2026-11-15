@@ -474,6 +474,10 @@ impl Binary {
 
 impl Capabilities {
     /// Extract long flags from clap's `--help` rendering.
+    ///
+    /// Only the option spec before the description column is scanned: prose
+    /// that mentions another flag (for example "see --provider") must not be
+    /// mistaken for a supported flag.
     fn parse_help(help: &str) -> Self {
         let mut flags = BTreeSet::new();
         for line in help.lines() {
@@ -481,7 +485,12 @@ impl Capabilities {
             if !trimmed.starts_with('-') {
                 continue;
             }
-            for token in trimmed.split([',', ' ', '\t']) {
+            let spec = match (trimmed.find("  "), trimmed.find('\t')) {
+                (Some(spaces), Some(tab)) => &trimmed[..spaces.min(tab)],
+                (Some(index), None) | (None, Some(index)) => &trimmed[..index],
+                (None, None) => trimmed,
+            };
+            for token in spec.split([',', ' ', '\t']) {
                 let token = token.trim();
                 let Some(rest) = token.strip_prefix("--") else {
                     continue;
@@ -629,6 +638,81 @@ Options:
             Some("1.8.5-dev+abc")
         );
         assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("   \n\t"), None);
+    }
+
+    #[test]
+    fn parses_help_without_collecting_flags_mentioned_in_prose() {
+        let help = "\
+Minimal coding agent
+
+Options:
+  -m, --model <MODEL>  Model name; see --provider for defaults
+  -v, --verbose\tExplain what happened; implies --trace
+      --sandbox-network[=<SANDBOX_NETWORK>]
+          Allow sandboxed bash commands to use the network
+";
+        let caps = Capabilities::parse_help(help);
+        assert!(caps.has("--model"));
+        assert!(caps.has("--verbose"));
+        assert!(caps.has("--sandbox-network"));
+        for prose_only in ["--provider", "--trace"] {
+            assert!(
+                !caps.has(prose_only),
+                "a flag merely mentioned in the description is not supported: {:?}",
+                caps.flags
+            );
+        }
+    }
+
+    #[test]
+    fn capability_accessors_mirror_the_flag_set() {
+        let caps = Capabilities::parse_help(
+            "\
+Options:
+      --acp
+      --loop
+      --status-socket <PATH>
+      --worktree <NAME>
+      --custom-mcp <NAME=COMMAND ...>
+      --advisor
+      --no-hooks
+",
+        );
+        assert!(caps.acp());
+        assert!(caps.loop_mode());
+        assert!(caps.status_signals());
+        assert!(caps.git_worktree());
+        assert!(caps.mcp());
+        assert!(caps.advisor());
+        assert!(caps.hooks());
+
+        let empty = Capabilities::default();
+        assert!(!empty.acp());
+        assert!(!empty.loop_mode());
+        assert!(!empty.hooks());
+    }
+
+    #[test]
+    fn version_parsing_handles_prefixes_and_extra_components() {
+        assert_eq!(parse_version_tuple("v1.8.0"), Some((1, 8, 0)));
+        assert_eq!(parse_version_tuple("1.8.0-rc1"), Some((1, 8, 0)));
+        assert_eq!(parse_version_tuple("1.8.0+build.7"), Some((1, 8, 0)));
+        assert_eq!(parse_version_tuple("1.8"), Some((1, 8, 0)));
+        assert_eq!(parse_version_tuple("1.8.0.1"), None);
+        assert_eq!(parse_version_tuple("1.8.x"), None);
+        assert_eq!(parse_version_tuple("garbage"), None);
+    }
+
+    #[test]
+    fn custom_minimum_versions_are_enforced() {
+        let caps = Capabilities {
+            version: Some("1.9.0".into()),
+            ..Capabilities::default()
+        };
+        caps.ensure_min_version_at_least("1.9").unwrap();
+        let err = caps.ensure_min_version_at_least("1.10.0").unwrap_err();
+        assert!(err.to_string().contains("1.10.0"), "{err}");
     }
 
     #[test]

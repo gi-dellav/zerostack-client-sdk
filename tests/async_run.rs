@@ -4,8 +4,11 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
 use zerostack_client_sdk::{
     AsyncConversation, AsyncRun, Command, Error, PermissionMode, RunOptions,
 };
@@ -162,6 +165,75 @@ async fn a_non_zero_exit_can_be_read_without_an_error() {
     let out = AsyncRun::print_allow_failure(&command, "p").await.unwrap();
     assert_eq!(out.code, Some(9));
     assert!(out.stderr.contains("partial"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_uses_its_custom_session_store_on_the_first_turn() {
+    let dir = support::temp_dir();
+    let command = session_command(dir.path());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let store = SessionStore::with_source(
+        dir.path().join("data"),
+        Arc::new(CountingSessions {
+            inner: SessionStore::at(dir.path().join("data")),
+            calls: Arc::clone(&calls),
+        }),
+    );
+    let mut conversation = AsyncConversation::with_name(&command, "counted")
+        .unwrap()
+        .with_session_store(store);
+
+    let first = conversation.send("one").await.unwrap();
+    assert!(
+        calls.load(Ordering::SeqCst) > 0,
+        "the conversation's custom source was not consulted"
+    );
+    assert_eq!(first.session.unwrap().name, "counted");
+}
+
+#[derive(Debug)]
+struct CountingSessions {
+    inner: SessionStore,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SessionSource for CountingSessions {
+    fn load(&self, id: &str) -> zerostack_client_sdk::Result<SessionRecord> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.load(id)
+    }
+
+    fn list(&self) -> zerostack_client_sdk::Result<Vec<SessionRecord>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_auto_named_runs_find_their_own_sessions() {
+    let dir = support::temp_dir();
+    let binary = support::stub_with_version(
+        dir.path(),
+        "zerostack-auto-concurrent",
+        support::CONCURRENT_SESSION_STUB,
+    );
+    let command = Command::new(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"));
+
+    let (first, second) = tokio::join!(
+        AsyncRun::print_session(&command, "first"),
+        AsyncRun::print_session(&command, "second")
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+
+    assert_ne!(first.session_name, second.session_name);
+    let first_session = first.session.expect("first session");
+    let second_session = second.session.expect("second session");
+    assert_ne!(first_session.id, second_session.id);
+    assert!(first_session.messages[0].content.contains("first"));
+    assert!(second_session.messages[0].content.contains("second"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
