@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 const EVENT_QUEUE: usize = 1024;
 
 use crate::agent::{Agent, AgentExecution, AgentOutput, exit_error};
+use crate::binary::Preflight;
 use crate::instance::{Capture, ExitStatus, Instance, InstanceId, Output, SpawnOptions};
 use crate::run::PrintOutput;
 use crate::sessions::{SessionRecord, SessionStore};
@@ -34,19 +35,76 @@ pub struct FleetOptions {
     pub max_parallel: usize,
     /// `SIGTERM` → `SIGKILL` grace per instance.
     pub termination_grace: Duration,
+    /// How much binary probing each spawn performs.
+    ///
+    /// [`Preflight::Off`] is not recommended.
+    pub preflight: Preflight,
 }
 
 impl Default for FleetOptions {
     fn default() -> Self {
         Self {
             capture: Capture::Piped,
-            status_dir: Some(
-                crate::path::short_temp_root()
-                    .join(format!("zerostack-sdk-{}", std::process::id())),
-            ),
+            status_dir: {
+                #[cfg(unix)]
+                {
+                    Some(
+                        crate::path::short_temp_root()
+                            .join(format!("zerostack-sdk-{}", std::process::id())),
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            },
             max_parallel: usize::MAX,
             termination_grace: Duration::from_secs(5),
+            preflight: Preflight::Full,
         }
+    }
+}
+
+impl FleetOptions {
+    /// Default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the concurrent instance limit.
+    pub fn max_parallel(mut self, max_parallel: usize) -> Self {
+        self.max_parallel = max_parallel;
+        self
+    }
+
+    /// Set the per-instance termination grace period.
+    pub fn termination_grace(mut self, grace: Duration) -> Self {
+        self.termination_grace = grace;
+        self
+    }
+
+    /// Set the output capture strategy.
+    pub fn capture(mut self, capture: Capture) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    /// Set the directory for per-instance status sockets.
+    pub fn status_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.status_dir = Some(dir.into());
+        self
+    }
+
+    /// Disable per-instance status sockets.
+    pub fn without_status_sockets(mut self) -> Self {
+        self.status_dir = None;
+        self
+    }
+
+    /// Choose how much binary probing each spawn performs.
+    pub fn preflight(mut self, preflight: Preflight) -> Self {
+        self.preflight = preflight;
+        self
     }
 }
 
@@ -87,6 +145,7 @@ pub struct Fleet {
     entries: Vec<Entry>,
     events_tx: SyncSender<(InstanceId, Signal)>,
     events_rx: Receiver<(InstanceId, Signal)>,
+    session_store: Option<SessionStore>,
 }
 
 #[derive(Debug)]
@@ -120,7 +179,14 @@ impl Fleet {
             entries: Vec::new(),
             events_tx,
             events_rx,
+            session_store: None,
         }
+    }
+
+    /// Use a custom session store for every spawned instance.
+    pub fn with_session_store(mut self, store: SessionStore) -> Self {
+        self.session_store = Some(store);
+        self
     }
 
     /// Fleet-wide settings in use.
@@ -142,10 +208,14 @@ impl Fleet {
     ) -> Result<InstanceId> {
         self.make_room()?;
         let id = InstanceId::new();
-        let sessions = SessionStore::for_command(command);
+        let sessions = self
+            .session_store
+            .clone()
+            .unwrap_or_else(|| SessionStore::for_command(command));
         let mut opts = SpawnOptions {
             capture: self.opts.capture.clone(),
             termination_grace: self.opts.termination_grace,
+            preflight: self.opts.preflight,
             session_name: Some(id.to_string()),
             ..SpawnOptions::default()
         };

@@ -42,9 +42,30 @@ impl AsyncSessionStore {
         }
     }
 
+    /// Wrap an existing [`SessionStore`], including a custom source.
+    pub fn from_store(store: SessionStore) -> Self {
+        Self { store }
+    }
+
+    /// The wrapped synchronous store.
+    pub fn store(&self) -> &SessionStore {
+        &self.store
+    }
+
     /// The directory scanned.
     pub fn dir(&self) -> &Path {
         self.store.dir()
+    }
+
+    async fn blocking<T, F>(&self, function: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(SessionStore) -> Result<T> + Send + 'static,
+    {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || function(store))
+            .await
+            .map_err(|error| Error::Protocol(format!("session task failed: {error}")))?
     }
 
     async fn session_files(&self) -> Result<Vec<(SystemTime, PathBuf)>> {
@@ -84,6 +105,10 @@ impl AsyncSessionStore {
 
     /// Load one session by exact id.
     pub async fn load(&self, id: &str) -> Result<SessionRecord> {
+        if self.store.has_custom_source() {
+            let id = id.to_string();
+            return self.blocking(move |store| store.load(&id)).await;
+        }
         let path = self.store.session_path(id)?;
         let json = tokio::fs::read_to_string(&path).await?;
         parse_session(&path, &json)
@@ -96,6 +121,9 @@ impl AsyncSessionStore {
 
     /// The most recently modified readable session.
     pub async fn latest(&self) -> Result<Option<SessionRecord>> {
+        if self.store.has_custom_source() {
+            return self.blocking(|store| store.latest()).await;
+        }
         let mut files = self.session_files().await?;
         files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
         let Some((_, path)) = files.into_iter().next() else {
@@ -106,6 +134,9 @@ impl AsyncSessionStore {
 
     /// Sessions ordered newest first by file mtime.
     pub async fn list_recent(&self, limit: usize) -> Result<Vec<SessionRecord>> {
+        if self.store.has_custom_source() {
+            return self.blocking(move |store| store.list_recent(limit)).await;
+        }
         let mut files = self.session_files().await?;
         files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
         let mut sessions = Vec::new();
@@ -123,6 +154,12 @@ impl AsyncSessionStore {
     /// Sessions whose id starts with `prefix`, or whose name contains it
     /// (case-insensitive).
     pub async fn find_by_prefix(&self, prefix: &str) -> Result<Vec<SessionRecord>> {
+        if self.store.has_custom_source() {
+            let prefix = prefix.to_string();
+            return self
+                .blocking(move |store| store.find_by_prefix(&prefix))
+                .await;
+        }
         let needle = prefix.to_lowercase();
         let mut found = Vec::new();
         for (_, path) in self.session_files().await? {
@@ -160,6 +197,12 @@ impl AsyncSessionStore {
 
     /// Every session whose `name` matches exactly, ignoring case, newest first.
     pub async fn find_all_by_name(&self, name: &str) -> Result<Vec<SessionRecord>> {
+        if self.store.has_custom_source() {
+            let name = name.to_string();
+            return self
+                .blocking(move |store| store.find_all_by_name(&name))
+                .await;
+        }
         let needle = name.to_lowercase();
         let mut matches = Vec::new();
         for (_, path) in self.session_files().await? {
@@ -240,6 +283,9 @@ impl AsyncSessionStore {
 
     /// Every readable session, newest first.
     pub async fn list(&self) -> Result<Vec<SessionRecord>> {
+        if self.store.has_custom_source() {
+            return self.blocking(|store| store.list()).await;
+        }
         let mut sessions = Vec::new();
         for (_, path) in self.session_files().await? {
             if let Some(session) = self.read_skipping_bad(&path).await {

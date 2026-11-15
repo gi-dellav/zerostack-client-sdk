@@ -3,15 +3,20 @@
 //! [`AsyncLoop::without_check`] treats exit code 0 as success, and
 //! [`AsyncLoop::run_in_fleet`] spawns attempts through an [`AsyncFleet`].
 
+use std::future::Future;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::pin::Pin;
+use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
 use super::{AsyncAgent, AsyncFleet};
 use crate::agent::{AgentCheckpoint, AgentCheckpointStatus};
 use crate::instance::InstanceId;
-use crate::r#loop::{LoopAttempt, LoopFailure, LoopOptions, LoopOutcome};
+use crate::r#loop::{
+    AttemptEndHook, AttemptStartHook, BackoffFn, LoopAttempt, LoopFailure, LoopOptions,
+    LoopOutcome, PromptFn,
+};
 use crate::{Command, Error, Result};
 
 /// A checkpointed retry loop for async agents.
@@ -19,12 +24,22 @@ use crate::{Command, Error, Result};
 /// Mirrors [`crate::Loop`] and can drive either an [`AsyncAgent`] or a raw
 /// [`Command`] through [`AsyncLoop::with_command`]. The check is a synchronous
 /// Rust closure; it should not block for long because it runs on the async task.
-type CheckFn = Box<dyn Fn(&LoopAttempt) -> bool + Send + Sync>;
+type BoxCheckFuture = Pin<Box<dyn Future<Output = Result<bool>> + Send>>;
+type SyncCheck = Box<dyn Fn(&LoopAttempt) -> Result<bool> + Send + Sync>;
+
+enum AsyncCheck {
+    Sync(SyncCheck),
+    Async(Box<dyn Fn(LoopAttempt) -> BoxCheckFuture + Send + Sync>),
+}
 
 pub struct AsyncLoop {
     agent: AsyncAgent,
     options: LoopOptions,
-    check: Option<CheckFn>,
+    check: Option<AsyncCheck>,
+    prompt_fn: Option<PromptFn>,
+    on_start: Option<AttemptStartHook>,
+    on_end: Option<AttemptEndHook>,
+    backoff: Option<BackoffFn>,
 }
 
 impl std::fmt::Debug for AsyncLoop {
@@ -46,7 +61,50 @@ impl AsyncLoop {
         Self {
             agent,
             options: LoopOptions::default(),
-            check: Some(Box::new(check)),
+            check: Some(AsyncCheck::Sync(Box::new(move |attempt| {
+                Ok(check(attempt))
+            }))),
+            prompt_fn: None,
+            on_start: None,
+            on_end: None,
+            backoff: None,
+        }
+    }
+
+    /// Create a loop with a fallible synchronous check closure.
+    pub fn try_new<F>(agent: AsyncAgent, check: F) -> Self
+    where
+        F: Fn(&LoopAttempt) -> Result<bool> + Send + Sync + 'static,
+    {
+        Self {
+            agent,
+            options: LoopOptions::default(),
+            check: Some(AsyncCheck::Sync(Box::new(check))),
+            prompt_fn: None,
+            on_start: None,
+            on_end: None,
+            backoff: None,
+        }
+    }
+
+    /// Create a loop whose check is an async closure.
+    ///
+    /// The closure receives the attempt by value so it can be awaited.
+    pub fn new_async<F, Fut>(agent: AsyncAgent, check: F) -> Self
+    where
+        F: Fn(LoopAttempt) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<bool>> + Send + 'static,
+    {
+        Self {
+            agent,
+            options: LoopOptions::default(),
+            check: Some(AsyncCheck::Async(Box::new(move |attempt| {
+                Box::pin(check(attempt))
+            }))),
+            prompt_fn: None,
+            on_start: None,
+            on_end: None,
+            backoff: None,
         }
     }
 
@@ -60,6 +118,10 @@ impl AsyncLoop {
             agent,
             options: LoopOptions::default(),
             check: None,
+            prompt_fn: None,
+            on_start: None,
+            on_end: None,
+            backoff: None,
         }
     }
 
@@ -127,6 +189,42 @@ impl AsyncLoop {
     /// Every checkpoint for the loop's agent, newest first.
     pub async fn history(&self) -> Result<Vec<AgentCheckpoint>> {
         self.agent.history().await
+    }
+
+    /// Derive the next attempt's prompt from the previous attempt.
+    pub fn with_prompt_fn<F>(mut self, prompt_fn: F) -> Self
+    where
+        F: Fn(&LoopAttempt) -> Option<String> + Send + Sync + 'static,
+    {
+        self.prompt_fn = Some(Box::new(prompt_fn));
+        self
+    }
+
+    /// Call `hook` with the attempt number before each attempt starts.
+    pub fn on_attempt_start<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(u32) + Send + Sync + 'static,
+    {
+        self.on_start = Some(Box::new(hook));
+        self
+    }
+
+    /// Call `hook` after each attempt's final checkpoint is written.
+    pub fn on_attempt_end<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&LoopAttempt) + Send + Sync + 'static,
+    {
+        self.on_end = Some(Box::new(hook));
+        self
+    }
+
+    /// Use a dynamic delay before retrying; overrides [`LoopOptions::retry_delay`].
+    pub fn with_backoff<F>(mut self, backoff: F) -> Self
+    where
+        F: Fn(u32) -> Duration + Send + Sync + 'static,
+    {
+        self.backoff = Some(Box::new(backoff));
+        self
     }
 
     /// Start a fresh loop cycle.
@@ -231,13 +329,14 @@ impl AsyncLoop {
         self.run_inner(prompt, Some(checkpoint), fleet).await
     }
 
-    fn check_passed(&self, attempt: &LoopAttempt) -> bool {
+    async fn check_passed(&self, attempt: &LoopAttempt) -> Result<bool> {
         match &self.check {
-            Some(check) => check(attempt),
-            None => attempt
+            Some(AsyncCheck::Sync(check)) => check(attempt),
+            Some(AsyncCheck::Async(check)) => check(attempt.clone()).await,
+            None => Ok(attempt
                 .output
                 .as_ref()
-                .is_some_and(|output| output.success()),
+                .is_some_and(|output| output.success())),
         }
     }
 
@@ -288,6 +387,7 @@ impl AsyncLoop {
             .clone()
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("{}-loop-{}", self.agent.name(), InstanceId::new()));
+        let mut current_prompt = prompt;
 
         while completed < self.options.max_attempts {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -297,7 +397,7 @@ impl AsyncLoop {
                         last_finished_attempt,
                         parent_id.take(),
                         session.as_ref(),
-                        &prompt,
+                        &current_prompt,
                         None,
                         Some("loop timed out".into()),
                         None,
@@ -318,7 +418,7 @@ impl AsyncLoop {
                     attempt,
                     parent_id.take(),
                     session.as_ref(),
-                    &prompt,
+                    &current_prompt,
                     None,
                     None,
                     None,
@@ -331,12 +431,15 @@ impl AsyncLoop {
                 None
             };
 
+            if let Some(hook) = &self.on_start {
+                hook(attempt);
+            }
             let started_at = SystemTime::now();
             let result = if let Some(fleet) = fleet.as_mut() {
                 fleet
                     .run_agent_attempt(
                         &self.agent,
-                        &prompt,
+                        &current_prompt,
                         if self.options.continue_session {
                             session.as_ref()
                         } else {
@@ -345,10 +448,12 @@ impl AsyncLoop {
                     )
                     .await
             } else if self.options.continue_session && session.is_some() {
-                self.agent.execute(&prompt, session.as_ref(), None).await
+                self.agent
+                    .execute(&current_prompt, session.as_ref(), None)
+                    .await
             } else {
                 self.agent
-                    .execute(&prompt, None, Some(&loop_session_name))
+                    .execute(&current_prompt, None, Some(&loop_session_name))
                     .await
             };
             let finished_at = SystemTime::now();
@@ -363,12 +468,17 @@ impl AsyncLoop {
                         output: Some(execution.output.clone()),
                         error: execution.failure.clone(),
                         check_passed: None,
+                        check_error: None,
                         checkpoint_id: running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                         started_at,
                         finished_at,
                     };
-                    let passed = self.check_passed(&attempt_record);
+                    let (passed, check_error) = match self.check_passed(&attempt_record).await {
+                        Ok(passed) => (passed, None),
+                        Err(error) => (false, Some(error.to_string())),
+                    };
                     attempt_record.check_passed = Some(passed);
+                    attempt_record.check_error = check_error.clone();
 
                     if checkpointing {
                         let checkpoint = self.agent.make_checkpoint(
@@ -380,9 +490,9 @@ impl AsyncLoop {
                             attempt,
                             running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                             execution.output.session.as_ref().or(session.as_ref()),
-                            &prompt,
+                            &current_prompt,
                             Some(&execution.output),
-                            execution.failure.clone(),
+                            execution.failure.clone().or_else(|| check_error.clone()),
                             Some(passed),
                         );
                         self.agent.save_checkpoint_async(checkpoint.clone()).await?;
@@ -390,6 +500,13 @@ impl AsyncLoop {
                         last_checkpoint = Some(checkpoint);
                     }
 
+                    if let Some(hook) = &self.on_end {
+                        hook(&attempt_record);
+                    }
+                    let next_prompt = self
+                        .prompt_fn
+                        .as_ref()
+                        .and_then(|prompt_fn| prompt_fn(&attempt_record));
                     attempts.push(attempt_record);
                     completed += 1;
                     last_finished_attempt = attempt;
@@ -399,6 +516,13 @@ impl AsyncLoop {
                             checkpoint: last_checkpoint,
                         });
                     }
+                    if let Some(error) = check_error {
+                        return Ok(LoopOutcome::Failed {
+                            attempts,
+                            checkpoint: last_checkpoint,
+                            reason: LoopFailure::CheckError(error),
+                        });
+                    }
                     if execution.failure.is_some() && self.options.stop_on_run_error {
                         return Ok(LoopOutcome::Failed {
                             attempts,
@@ -406,9 +530,17 @@ impl AsyncLoop {
                             reason: LoopFailure::RunError(execution.failure.unwrap_or_default()),
                         });
                     }
+                    if let Some(next_prompt) = next_prompt {
+                        current_prompt = next_prompt;
+                    }
+                    let delay = self
+                        .backoff
+                        .as_ref()
+                        .map(|backoff| backoff(attempt))
+                        .unwrap_or(self.options.retry_delay);
                     attempt = attempt.saturating_add(1);
-                    if !self.options.retry_delay.is_zero() {
-                        tokio::time::sleep(self.options.retry_delay).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
                 }
                 Err(error) => {
@@ -418,12 +550,17 @@ impl AsyncLoop {
                         output: None,
                         error: Some(message.clone()),
                         check_passed: None,
+                        check_error: None,
                         checkpoint_id: running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                         started_at,
                         finished_at,
                     };
-                    let passed = self.check_passed(&attempt_record);
+                    let (passed, check_error) = match self.check_passed(&attempt_record).await {
+                        Ok(passed) => (passed, None),
+                        Err(error) => (false, Some(error.to_string())),
+                    };
                     attempt_record.check_passed = Some(passed);
+                    attempt_record.check_error = check_error.clone();
 
                     if checkpointing {
                         let checkpoint = self.agent.make_checkpoint(
@@ -435,7 +572,7 @@ impl AsyncLoop {
                             attempt,
                             running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                             session.as_ref(),
-                            &prompt,
+                            &current_prompt,
                             None,
                             Some(message.clone()),
                             Some(passed),
@@ -445,6 +582,13 @@ impl AsyncLoop {
                         last_checkpoint = Some(checkpoint);
                     }
 
+                    if let Some(hook) = &self.on_end {
+                        hook(&attempt_record);
+                    }
+                    let next_prompt = self
+                        .prompt_fn
+                        .as_ref()
+                        .and_then(|prompt_fn| prompt_fn(&attempt_record));
                     attempts.push(attempt_record);
                     completed += 1;
                     last_finished_attempt = attempt;
@@ -454,6 +598,13 @@ impl AsyncLoop {
                             checkpoint: last_checkpoint,
                         });
                     }
+                    if let Some(error) = check_error {
+                        return Ok(LoopOutcome::Failed {
+                            attempts,
+                            checkpoint: last_checkpoint,
+                            reason: LoopFailure::CheckError(error),
+                        });
+                    }
                     if self.options.stop_on_run_error {
                         return Ok(LoopOutcome::Failed {
                             attempts,
@@ -461,9 +612,17 @@ impl AsyncLoop {
                             reason: LoopFailure::RunError(message),
                         });
                     }
+                    if let Some(next_prompt) = next_prompt {
+                        current_prompt = next_prompt;
+                    }
+                    let delay = self
+                        .backoff
+                        .as_ref()
+                        .map(|backoff| backoff(attempt))
+                        .unwrap_or(self.options.retry_delay);
                     attempt = attempt.saturating_add(1);
-                    if !self.options.retry_delay.is_zero() {
-                        tokio::time::sleep(self.options.retry_delay).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
                 }
             }
@@ -478,7 +637,7 @@ impl AsyncLoop {
                     .map(|checkpoint| checkpoint.id.clone())
                     .or(parent_id),
                 session.as_ref(),
-                &prompt,
+                &current_prompt,
                 None,
                 Some("attempt limit reached".into()),
                 None,

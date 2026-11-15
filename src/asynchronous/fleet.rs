@@ -24,6 +24,7 @@ pub struct AsyncFleet {
     entries: Vec<AsyncEntry>,
     events_tx: mpsc::Sender<(InstanceId, Signal)>,
     events_rx: mpsc::Receiver<(InstanceId, Signal)>,
+    session_store: Option<AsyncSessionStore>,
 }
 
 #[derive(Debug)]
@@ -53,7 +54,14 @@ impl AsyncFleet {
             entries: Vec::new(),
             events_tx,
             events_rx,
+            session_store: None,
         }
+    }
+
+    /// Use a custom session store for every spawned instance.
+    pub fn with_session_store(mut self, store: crate::sessions::SessionStore) -> Self {
+        self.session_store = Some(AsyncSessionStore::from_store(store));
+        self
     }
 
     /// Fleet-wide settings in use.
@@ -75,7 +83,10 @@ impl AsyncFleet {
     ) -> Result<InstanceId> {
         self.make_room().await?;
         let id = InstanceId::new();
-        let sessions = AsyncSessionStore::for_command(command);
+        let sessions = match &self.session_store {
+            Some(store) => store.clone(),
+            None => AsyncSessionStore::for_command(command),
+        };
         let mut opts = SpawnOptions {
             capture: self.opts.capture.clone(),
             termination_grace: self.opts.termination_grace,

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::binary::Preflight;
 use crate::instance::{Capture, Instance, Output, OutputObserver, SpawnOptions};
 use crate::sessions::{SessionRecord, SessionStore};
 use crate::{Command, Error, Mode, Result};
@@ -58,6 +59,12 @@ pub struct RunOptions {
     pub session_timeout: Duration,
     /// Spawn settings (capture, status socket, observer, session name).
     pub spawn: SpawnOptions,
+    /// Custom session store used for correlation and resume.
+    ///
+    /// `None` resolves the store from the command's child environment. The
+    /// store is not serialized.
+    #[serde(skip)]
+    pub session_store: Option<SessionStore>,
 }
 
 impl Default for RunOptions {
@@ -69,6 +76,7 @@ impl Default for RunOptions {
                 max_output_bytes: 16 << 20,
                 ..SpawnOptions::default()
             },
+            session_store: None,
         }
     }
 }
@@ -109,6 +117,15 @@ impl RunOptions {
         self
     }
 
+    /// Choose how much binary probing to run before spawning.
+    ///
+    /// [`Preflight::Off`] is available for forks and wrappers but is not
+    /// recommended.
+    pub fn preflight(mut self, preflight: Preflight) -> Self {
+        self.spawn.preflight = preflight;
+        self
+    }
+
     /// Observe live output chunks.
     pub fn output_observer(mut self, observer: OutputObserver) -> Self {
         self.spawn.output_observer = Some(observer);
@@ -124,6 +141,12 @@ impl RunOptions {
     /// Set the `--name` used for session correlation.
     pub fn session_name(mut self, name: impl Into<String>) -> Self {
         self.spawn.session_name = Some(name.into());
+        self
+    }
+
+    /// Use a custom session store for correlation and resume.
+    pub fn session_store(mut self, store: SessionStore) -> Self {
+        self.session_store = Some(store);
         self
     }
 }
@@ -281,6 +304,37 @@ impl Run {
         Self::print_session_with_options(&command, prompt, &options)
     }
 
+    /// Run an already-built command, without appending a prompt.
+    ///
+    /// This is the escape hatch for modes and flags that [`Run::print`] does
+    /// not model. The command is used as-is; the SDK only spawns, waits, and
+    /// captures output. A non-zero exit is returned as [`Error::Exit`]; use
+    /// [`Run::execute_allow_failure`] to inspect it as data.
+    pub fn execute(command: &Command, options: &RunOptions) -> Result<PrintOutput> {
+        Self::execute_inner(command, options, true)
+    }
+
+    /// [`Run::execute`] that reports a non-zero exit in the output.
+    pub fn execute_allow_failure(command: &Command, options: &RunOptions) -> Result<PrintOutput> {
+        Self::execute_inner(command, options, false)
+    }
+
+    fn execute_inner(
+        command: &Command,
+        options: &RunOptions,
+        fail_on_exit: bool,
+    ) -> Result<PrintOutput> {
+        let mut instance = Instance::spawn(command, options.spawn.clone())?;
+        let (status, output) = instance.wait_output(Some(options.timeout))?;
+        if fail_on_exit && !status.success {
+            return Err(Error::Exit {
+                code: status.code,
+                stderr_tail: tail(&output.stderr),
+            });
+        }
+        Ok(PrintOutput::from_parts(status, output))
+    }
+
     /// Run a shell command through zerostack's `!<cmd>` path.
     ///
     /// Needs no provider, model or API key: the output is the command's
@@ -328,7 +382,10 @@ impl Run {
         let command = command.clone().print().message(prompt);
         let mut spawn = options.spawn.clone();
 
-        let store = SessionStore::for_command(&command);
+        let store = options
+            .session_store
+            .clone()
+            .unwrap_or_else(|| SessionStore::for_command(&command));
         let session_enabled = want_session && !command.has_flag("--no-session");
         let resuming = command.has_flag("--session");
         let continuing = !resuming && command.has_flag("--continue");

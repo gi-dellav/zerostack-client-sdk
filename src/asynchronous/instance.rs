@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::AsyncStatusListener;
+#[cfg(unix)]
+use crate::instance::kill_group;
 use crate::instance::{Capture, InstanceId};
 use crate::instance::{
     ExitStatus, Output, OutputEvent, OutputObserver, SpawnOptions, Stream, absolute_socket_path,
-    decode_utf8, kill_group,
+    decode_utf8,
 };
 use crate::status::{InstanceState, Signal};
 use crate::sync::lock as lock_mutex;
@@ -31,6 +33,7 @@ pub struct AsyncInstance {
     id: InstanceId,
     pid: u32,
     child: Option<tokio::process::Child>,
+    stdin: Option<tokio::process::ChildStdin>,
     stdout: AsyncSink,
     stderr: AsyncSink,
     status: Option<AsyncStatusListener>,
@@ -56,8 +59,16 @@ impl AsyncInstance {
                 id.as_str()
             )));
         }
-        let events = AsyncOutputBus::new(opts.output_observer.take());
+        let events = AsyncOutputBus::new(opts.output_observer.take(), opts.output_buffer);
         let mut command = command.clone();
+
+        #[cfg(not(unix))]
+        if opts.status_socket.is_some() || command.has_flag("--status-socket") {
+            return Err(Error::Unsupported {
+                feature: "status signals".into(),
+                hint: "the --status-socket protocol requires Unix domain sockets".into(),
+            });
+        }
 
         let session_name = match &opts.session_name {
             Some(name) => {
@@ -84,7 +95,7 @@ impl AsyncInstance {
             }
         };
 
-        command.check_binary_async().await?;
+        command.check_binary_with_async(opts.preflight).await?;
 
         let mut std_command = command.std_command()?;
         #[cfg(unix)]
@@ -92,10 +103,24 @@ impl AsyncInstance {
             use std::os::unix::process::CommandExt;
             std_command.process_group(0);
         }
+        if let Some(mode) = opts.stdin {
+            std_command.stdin(match mode {
+                crate::instance::StdinMode::Null => Stdio::null(),
+                crate::instance::StdinMode::Inherit => Stdio::inherit(),
+                crate::instance::StdinMode::Piped => Stdio::piped(),
+            });
+        }
+        for key in &opts.env_remove {
+            std_command.env_remove(key);
+        }
+        for (key, value) in &opts.envs {
+            std_command.env(key, value);
+        }
         let cap = opts.max_output_bytes;
 
         std_command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut capture_files = None;
+        let mut tee_files = None;
         match &opts.capture {
             Capture::Piped => {}
             Capture::Files { dir } => {
@@ -114,40 +139,75 @@ impl AsyncInstance {
                 std_command.stderr(Stdio::from(err_file.into_std().await));
                 capture_files = Some((out_path, err_path));
             }
+            Capture::Tee { dir } => {
+                crate::instance::create_capture_dir(dir)?;
+                let out_path = dir.join(format!("{id}.stdout"));
+                let err_path = dir.join(format!("{id}.stderr"));
+                let out_file = create_capture_file(&out_path).await?;
+                let err_file = match create_capture_file(&err_path).await {
+                    Ok(file) => file,
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&out_path).await;
+                        return Err(Error::Io(e));
+                    }
+                };
+                tee_files = Some((out_file, err_file));
+            }
+        }
+
+        if let Some(hook) = &opts.spawn_hook {
+            hook.call(&mut std_command);
         }
 
         let mut command = tokio::process::Command::from(std_command);
+        if let Some(hook) = &opts.async_spawn_hook {
+            hook.call(&mut command);
+        }
         command.kill_on_drop(true);
         let mut child = command.spawn().map_err(Error::Spawn)?;
         let pid = child
             .id()
             .ok_or_else(|| Error::Protocol("spawned zerostack process has no process id".into()))?;
+        let stdin = if opts.stdin == Some(crate::instance::StdinMode::Piped) {
+            child.stdin.take()
+        } else {
+            None
+        };
 
         let (stdout, stderr) = match capture_files {
             Some((out_path, err_path)) => (
                 AsyncSink::file(out_path, cap),
                 AsyncSink::file(err_path, cap),
             ),
-            None => (
-                AsyncSink::pipe(
-                    child.stdout.take(),
-                    cap,
-                    Stream::Stdout,
-                    Arc::clone(&events),
-                ),
-                AsyncSink::pipe(
-                    child.stderr.take(),
-                    cap,
-                    Stream::Stderr,
-                    Arc::clone(&events),
-                ),
-            ),
+            None => {
+                let (stdout_tee, stderr_tee) = match tee_files {
+                    Some((out_file, err_file)) => (Some(out_file), Some(err_file)),
+                    None => (None, None),
+                };
+                (
+                    AsyncSink::pipe(
+                        child.stdout.take(),
+                        cap,
+                        Stream::Stdout,
+                        Arc::clone(&events),
+                        stdout_tee,
+                    ),
+                    AsyncSink::pipe(
+                        child.stderr.take(),
+                        cap,
+                        Stream::Stderr,
+                        Arc::clone(&events),
+                        stderr_tee,
+                    ),
+                )
+            }
         };
 
         Ok(Self {
             id,
             pid,
             child: Some(child),
+            stdin,
             stdout,
             stderr,
             status,
@@ -159,6 +219,36 @@ impl AsyncInstance {
             drain_timeout: opts.output_drain_timeout,
             events,
         })
+    }
+
+    /// A writable handle to the child's stdin, when [`crate::instance::StdinMode::Piped`]
+    /// was requested and the pipe has not been taken.
+    pub fn stdin(&mut self) -> Option<&mut tokio::process::ChildStdin> {
+        self.stdin.as_mut()
+    }
+
+    /// Take the child's stdin handle, transferring ownership to the caller.
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.stdin.take()
+    }
+
+    /// Write bytes to the child's stdin.
+    ///
+    /// Returns [`Error::InvalidArgs`] when stdin was not piped or has already
+    /// been taken.
+    pub async fn write_stdin(&mut self, data: impl AsRef<[u8]>) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| Error::InvalidArgs("stdin is not piped; use StdinMode::Piped".into()))?;
+        stdin.write_all(data.as_ref()).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    /// Close the child's stdin pipe without taking the handle.
+    pub fn close_stdin(&mut self) {
+        self.stdin.take();
     }
 
     /// SDK-side id.
@@ -420,14 +510,16 @@ struct AsyncOutputBus {
     observer: Option<OutputObserver>,
     subscribers: Mutex<Vec<mpsc::Sender<OutputEvent>>>,
     closed: AtomicBool,
+    capacity: usize,
 }
 
 impl AsyncOutputBus {
-    fn new(observer: Option<OutputObserver>) -> Arc<Self> {
+    fn new(observer: Option<OutputObserver>, capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             observer,
             subscribers: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
+            capacity: capacity.max(1),
         })
     }
 
@@ -436,7 +528,7 @@ impl AsyncOutputBus {
     }
 
     fn subscribe(&self) -> mpsc::Receiver<OutputEvent> {
-        let (tx, rx) = mpsc::channel(1024);
+        let (tx, rx) = mpsc::channel(self.capacity);
         lock_mutex(&self.subscribers).push(tx);
         rx
     }
@@ -464,12 +556,18 @@ struct AsyncSink {
 }
 
 impl AsyncSink {
-    fn pipe<R>(reader: Option<R>, cap: usize, stream: Stream, events: Arc<AsyncOutputBus>) -> Self
+    fn pipe<R>(
+        reader: Option<R>,
+        cap: usize,
+        stream: Stream,
+        events: Arc<AsyncOutputBus>,
+        tee: Option<tokio::fs::File>,
+    ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
         Self {
-            pipe: reader.map(|reader| AsyncPipe::spawn(reader, cap, stream, events)),
+            pipe: reader.map(|reader| AsyncPipe::spawn(reader, cap, stream, events, tee)),
             file: None,
             cap,
         }
@@ -556,7 +654,13 @@ impl fmt::Debug for AsyncPipe {
 }
 
 impl AsyncPipe {
-    fn spawn<R>(mut reader: R, cap: usize, stream: Stream, events: Arc<AsyncOutputBus>) -> Self
+    fn spawn<R>(
+        mut reader: R,
+        cap: usize,
+        stream: Stream,
+        events: Arc<AsyncOutputBus>,
+        mut tee: Option<tokio::fs::File>,
+    ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
@@ -571,6 +675,11 @@ impl AsyncPipe {
                 match reader.read(&mut chunk).await {
                     Ok(0) => break,
                     Ok(n) => {
+                        if let Some(file) = tee.as_mut()
+                            && file.write_all(&chunk[..n]).await.is_err()
+                        {
+                            failed = true;
+                        }
                         pending.extend_from_slice(&chunk[..n]);
                         if let Some(text) = decode_utf8(&mut pending, false) {
                             events.publish(OutputEvent { stream, text });

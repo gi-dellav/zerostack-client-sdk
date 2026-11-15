@@ -15,6 +15,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -208,6 +209,28 @@ impl AgentCheckpoint {
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
+}
+
+/// Storage for agent checkpoints.
+///
+/// [`AgentCheckpoints`] is the default JSON filesystem implementation. Implement
+/// this trait to keep checkpoints in a database, object store, or in-memory test
+/// fixture.
+pub trait CheckpointStore: Send + Sync + std::fmt::Debug {
+    /// Write a checkpoint atomically where the backend supports it.
+    fn save(&self, checkpoint: &AgentCheckpoint) -> Result<()>;
+    /// Load one checkpoint by exact id.
+    fn load(&self, id: &str) -> Result<AgentCheckpoint>;
+    /// Every readable checkpoint, newest first.
+    fn history(&self) -> Result<Vec<AgentCheckpoint>>;
+    /// The newest checkpoint, if any.
+    fn latest(&self) -> Result<Option<AgentCheckpoint>> {
+        Ok(self.history()?.into_iter().next())
+    }
+    /// Remove one checkpoint.
+    fn delete(&self, id: &str) -> Result<()>;
+    /// Remove every checkpoint visible to this store.
+    fn clear(&self) -> Result<()>;
 }
 
 /// A JSON checkpoint directory for one agent.
@@ -412,6 +435,32 @@ impl AgentCheckpoints {
     }
 }
 
+impl CheckpointStore for AgentCheckpoints {
+    fn save(&self, checkpoint: &AgentCheckpoint) -> Result<()> {
+        AgentCheckpoints::save(self, checkpoint)
+    }
+
+    fn load(&self, id: &str) -> Result<AgentCheckpoint> {
+        AgentCheckpoints::load(self, id)
+    }
+
+    fn history(&self) -> Result<Vec<AgentCheckpoint>> {
+        AgentCheckpoints::history(self)
+    }
+
+    fn latest(&self) -> Result<Option<AgentCheckpoint>> {
+        AgentCheckpoints::latest(self)
+    }
+
+    fn delete(&self, id: &str) -> Result<()> {
+        AgentCheckpoints::delete(self, id)
+    }
+
+    fn clear(&self) -> Result<()> {
+        AgentCheckpoints::clear(self)
+    }
+}
+
 /// A reusable, checkpointed agent.
 ///
 /// The command must not use `--no-session` while checkpoints are enabled:
@@ -431,6 +480,10 @@ pub struct Agent {
     options: RunOptions,
     checkpoint_dir: Option<PathBuf>,
     checkpoints_enabled: bool,
+    #[serde(skip)]
+    checkpoint_store: Option<Arc<dyn CheckpointStore>>,
+    #[serde(skip)]
+    session_store: Option<SessionStore>,
 }
 
 impl Agent {
@@ -442,6 +495,8 @@ impl Agent {
             options: RunOptions::default(),
             checkpoint_dir: None,
             checkpoints_enabled: true,
+            checkpoint_store: None,
+            session_store: None,
         }
     }
 
@@ -482,6 +537,16 @@ impl Agent {
     pub fn with_checkpoints(mut self, dir: impl Into<PathBuf>) -> Self {
         self.checkpoint_dir = Some(dir.into());
         self.checkpoints_enabled = true;
+        self.checkpoint_store = None;
+        self
+    }
+
+    /// Use a custom checkpoint backend.
+    ///
+    /// The store is not serialized; re-supply it after deserializing an agent.
+    pub fn with_checkpoint_store(mut self, store: Arc<dyn CheckpointStore>) -> Self {
+        self.checkpoint_store = Some(store);
+        self.checkpoints_enabled = true;
         self
     }
 
@@ -511,7 +576,10 @@ impl Agent {
         self.checkpoints_enabled
     }
 
-    /// The checkpoint store this agent uses.
+    /// The filesystem checkpoint store this agent would use.
+    ///
+    /// When [`Agent::with_checkpoint_store`] is configured, internal operations
+    /// use that store instead; use [`Agent::checkpoint_store`] to reach it.
     pub fn checkpoints(&self) -> AgentCheckpoints {
         match &self.checkpoint_dir {
             Some(dir) => AgentCheckpoints::at(dir),
@@ -519,9 +587,31 @@ impl Agent {
         }
     }
 
-    /// The session store resolved from this agent's child environment.
+    /// The checkpoint backend this agent uses.
+    pub fn checkpoint_store(&self) -> Arc<dyn CheckpointStore> {
+        match &self.checkpoint_store {
+            Some(store) => Arc::clone(store),
+            None => Arc::new(self.checkpoints()),
+        }
+    }
+
+    /// Use a custom session store for lookup, resume, and correlation.
+    ///
+    /// The store is not serialized; re-supply it after deserializing an agent.
+    pub fn with_session_store(mut self, store: SessionStore) -> Self {
+        self.session_store = Some(store);
+        self
+    }
+
+    /// The session store used by this agent.
+    ///
+    /// An explicit store wins over one configured in [`RunOptions`], which in
+    /// turn wins over the command's child environment.
     pub fn sessions(&self) -> SessionStore {
-        SessionStore::for_command(&self.command)
+        self.session_store
+            .clone()
+            .or_else(|| self.options.session_store.clone())
+            .unwrap_or_else(|| SessionStore::for_command(&self.command))
     }
 
     /// Load a session by exact id or by an id prefix/name.
@@ -590,7 +680,7 @@ impl Agent {
     /// Resume from the newest checkpoint.
     pub fn resume_latest(&self, prompt: &str) -> Result<AgentOutput> {
         let checkpoint = self
-            .checkpoints()
+            .checkpoint_store()
             .latest()?
             .ok_or_else(|| Error::InvalidArgs("no checkpoints to resume".into()))?;
         self.resume(&checkpoint, prompt)
@@ -598,7 +688,7 @@ impl Agent {
 
     /// Resume from one checkpoint id.
     pub fn resume_from(&self, checkpoint_id: &str, prompt: &str) -> Result<AgentOutput> {
-        let checkpoint = self.checkpoints().load(checkpoint_id)?;
+        let checkpoint = self.checkpoint_store().load(checkpoint_id)?;
         self.resume(&checkpoint, prompt)
     }
 
@@ -608,7 +698,7 @@ impl Agent {
     /// stored `agent` name does not match are ignored.
     pub fn history(&self) -> Result<Vec<AgentCheckpoint>> {
         Ok(self
-            .checkpoints()
+            .checkpoint_store()
             .history()?
             .into_iter()
             .filter(|checkpoint| checkpoint.agent == self.name)
@@ -622,7 +712,7 @@ impl Agent {
 
     /// Persist a checkpoint through this agent's store.
     pub fn save_checkpoint(&self, checkpoint: &AgentCheckpoint) -> Result<()> {
-        self.checkpoints().save(checkpoint)
+        self.checkpoint_store().save(checkpoint)
     }
 
     /// Run the agent until `check` passes, continuing the same session between
@@ -632,6 +722,14 @@ impl Agent {
         F: Fn(&LoopAttempt) -> bool + Send + Sync + 'static,
     {
         Loop::new(self.clone(), check).run(prompt)
+    }
+
+    /// Run the agent with a fallible check closure.
+    pub fn try_run_loop<F>(&self, prompt: &str, check: F) -> Result<LoopOutcome>
+    where
+        F: Fn(&LoopAttempt) -> Result<bool> + Send + Sync + 'static,
+    {
+        Loop::try_new(self.clone(), check).run(prompt)
     }
 
     /// Run one attempt through a [`Fleet`], so the process is tracked and
@@ -712,7 +810,7 @@ impl Agent {
                 None,
                 None,
             );
-            self.checkpoints().save(&checkpoint)?;
+            self.checkpoint_store().save(&checkpoint)?;
             Some(checkpoint.id)
         } else {
             None
@@ -739,7 +837,7 @@ impl Agent {
                         error.clone(),
                         None,
                     );
-                    self.checkpoints().save(&checkpoint)?;
+                    self.checkpoint_store().save(&checkpoint)?;
                 }
                 if error.is_some() {
                     Err(exit_error(&execution.output))
@@ -759,7 +857,7 @@ impl Agent {
                         Some(error.to_string()),
                         None,
                     );
-                    self.checkpoints().save(&checkpoint)?;
+                    self.checkpoint_store().save(&checkpoint)?;
                 }
                 Err(error)
             }
@@ -825,6 +923,9 @@ impl Agent {
     ) -> Result<AgentExecution> {
         let mut command = self.command.clone();
         let mut options = self.options.clone();
+        if options.session_store.is_none() {
+            options.session_store = self.session_store.clone();
+        }
         if let Some(previous) = previous {
             command = command.resume_session(previous);
         }

@@ -117,6 +117,9 @@ pub struct LoopAttempt {
     pub error: Option<String>,
     /// Result of the Rust check. `None` when no check was reached.
     pub check_passed: Option<bool>,
+    /// Error returned by a fallible check.
+    #[serde(default)]
+    pub check_error: Option<String>,
     /// The final checkpoint for this attempt, when checkpointing is enabled.
     pub checkpoint_id: Option<String>,
     /// Attempt start time.
@@ -152,6 +155,8 @@ pub enum LoopFailure {
     TimedOut,
     /// The agent could not run and `stop_on_run_error` was set.
     RunError(String),
+    /// A fallible check returned an error.
+    CheckError(String),
 }
 
 /// What a loop returned.
@@ -228,12 +233,20 @@ impl LoopOutcome {
 /// they are never printed by the SDK. Only checkpoint I/O and invalid
 /// configuration are returned as `Err`; a failed or exhausted loop is a normal
 /// [`LoopOutcome`].
-type CheckFn = Box<dyn Fn(&LoopAttempt) -> bool + Send + Sync>;
+type CheckFn = Box<dyn Fn(&LoopAttempt) -> Result<bool> + Send + Sync>;
+pub(crate) type PromptFn = Box<dyn Fn(&LoopAttempt) -> Option<String> + Send + Sync>;
+pub(crate) type AttemptStartHook = Box<dyn Fn(u32) + Send + Sync>;
+pub(crate) type AttemptEndHook = Box<dyn Fn(&LoopAttempt) + Send + Sync>;
+pub(crate) type BackoffFn = Box<dyn Fn(u32) -> Duration + Send + Sync>;
 
 pub struct Loop {
     agent: Agent,
     options: LoopOptions,
     check: Option<CheckFn>,
+    prompt_fn: Option<PromptFn>,
+    on_start: Option<AttemptStartHook>,
+    on_end: Option<AttemptEndHook>,
+    backoff: Option<BackoffFn>,
 }
 
 impl std::fmt::Debug for Loop {
@@ -255,7 +268,27 @@ impl Loop {
         Self {
             agent,
             options: LoopOptions::default(),
+            check: Some(Box::new(move |attempt| Ok(check(attempt)))),
+            prompt_fn: None,
+            on_start: None,
+            on_end: None,
+            backoff: None,
+        }
+    }
+
+    /// Create a loop with a fallible check closure.
+    pub fn try_new<F>(agent: Agent, check: F) -> Self
+    where
+        F: Fn(&LoopAttempt) -> Result<bool> + Send + Sync + 'static,
+    {
+        Self {
+            agent,
+            options: LoopOptions::default(),
             check: Some(Box::new(check)),
+            prompt_fn: None,
+            on_start: None,
+            on_end: None,
+            backoff: None,
         }
     }
 
@@ -271,6 +304,10 @@ impl Loop {
             agent,
             options: LoopOptions::default(),
             check: None,
+            prompt_fn: None,
+            on_start: None,
+            on_end: None,
+            backoff: None,
         }
     }
 
@@ -346,6 +383,45 @@ impl Loop {
         self.agent.history()
     }
 
+    /// Derive the next attempt's prompt from the previous attempt.
+    ///
+    /// Returning `None` keeps the current prompt. The default reuses the
+    /// original prompt for every attempt.
+    pub fn with_prompt_fn<F>(mut self, prompt_fn: F) -> Self
+    where
+        F: Fn(&LoopAttempt) -> Option<String> + Send + Sync + 'static,
+    {
+        self.prompt_fn = Some(Box::new(prompt_fn));
+        self
+    }
+
+    /// Call `hook` with the attempt number before each attempt starts.
+    pub fn on_attempt_start<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(u32) + Send + Sync + 'static,
+    {
+        self.on_start = Some(Box::new(hook));
+        self
+    }
+
+    /// Call `hook` after each attempt's final checkpoint is written.
+    pub fn on_attempt_end<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&LoopAttempt) + Send + Sync + 'static,
+    {
+        self.on_end = Some(Box::new(hook));
+        self
+    }
+
+    /// Use a dynamic delay before retrying; overrides [`LoopOptions::retry_delay`].
+    pub fn with_backoff<F>(mut self, backoff: F) -> Self
+    where
+        F: Fn(u32) -> Duration + Send + Sync + 'static,
+    {
+        self.backoff = Some(Box::new(backoff));
+        self
+    }
+
     /// Start a fresh loop cycle.
     pub fn run(self, prompt: &str) -> Result<LoopOutcome> {
         self.run_inner(prompt.to_string(), None, None)
@@ -407,7 +483,7 @@ impl Loop {
 
     /// Resume from one checkpoint id.
     pub fn resume_from(self, prompt: &str, checkpoint_id: &str) -> Result<LoopOutcome> {
-        let checkpoint = self.agent.checkpoints().load(checkpoint_id)?;
+        let checkpoint = self.agent.checkpoint_store().load(checkpoint_id)?;
         self.resume_from_checkpoint(prompt.to_string(), checkpoint, None)
     }
 
@@ -418,7 +494,7 @@ impl Loop {
         prompt: &str,
         checkpoint_id: &str,
     ) -> Result<LoopOutcome> {
-        let checkpoint = self.agent.checkpoints().load(checkpoint_id)?;
+        let checkpoint = self.agent.checkpoint_store().load(checkpoint_id)?;
         self.resume_from_checkpoint(prompt.to_string(), checkpoint, Some(fleet))
     }
 
@@ -438,13 +514,13 @@ impl Loop {
         self.run_inner(prompt, Some(checkpoint), fleet)
     }
 
-    fn check_passed(&self, attempt: &LoopAttempt) -> bool {
+    fn check_passed(&self, attempt: &LoopAttempt) -> Result<bool> {
         match &self.check {
             Some(check) => check(attempt),
-            None => attempt
+            None => Ok(attempt
                 .output
                 .as_ref()
-                .is_some_and(|output| output.success()),
+                .is_some_and(|output| output.success())),
         }
     }
 
@@ -454,7 +530,7 @@ impl Loop {
         prior: Option<AgentCheckpoint>,
         mut fleet: Option<&mut Fleet>,
     ) -> Result<LoopOutcome> {
-        let store = self.agent.checkpoints();
+        let store = self.agent.checkpoint_store();
         let checkpointing = self.options.checkpoint && self.agent.checkpoints_enabled();
         if checkpointing && self.agent.command().has_flag("--no-session") {
             return Err(Error::InvalidArgs(
@@ -496,6 +572,7 @@ impl Loop {
             .clone()
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("{}-loop-{}", self.agent.name(), InstanceId::new()));
+        let mut current_prompt = prompt;
 
         while completed < self.options.max_attempts {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -506,7 +583,7 @@ impl Loop {
                         last_finished_attempt,
                         parent_id.take(),
                         session.as_ref(),
-                        &prompt,
+                        &current_prompt,
                         None,
                         Some("loop timed out".into()),
                         None,
@@ -528,7 +605,7 @@ impl Loop {
                     attempt,
                     parent_id.take(),
                     session.as_ref(),
-                    &prompt,
+                    &current_prompt,
                     None,
                     None,
                     None,
@@ -541,11 +618,14 @@ impl Loop {
                 None
             };
 
+            if let Some(hook) = &self.on_start {
+                hook(attempt);
+            }
             let started_at = SystemTime::now();
             let result = if let Some(fleet) = fleet.as_mut() {
                 fleet.run_agent_attempt(
                     &self.agent,
-                    &prompt,
+                    &current_prompt,
                     if self.options.continue_session {
                         session.as_ref()
                     } else {
@@ -553,9 +633,10 @@ impl Loop {
                     },
                 )
             } else if self.options.continue_session && session.is_some() {
-                self.agent.execute(&prompt, session.as_ref(), None)
+                self.agent.execute(&current_prompt, session.as_ref(), None)
             } else {
-                self.agent.execute(&prompt, None, Some(&loop_session_name))
+                self.agent
+                    .execute(&current_prompt, None, Some(&loop_session_name))
             };
             let finished_at = SystemTime::now();
 
@@ -569,12 +650,17 @@ impl Loop {
                         output: Some(execution.output.clone()),
                         error: execution.failure.clone(),
                         check_passed: None,
+                        check_error: None,
                         checkpoint_id: running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                         started_at,
                         finished_at,
                     };
-                    let passed = self.check_passed(&attempt_record);
+                    let (passed, check_error) = match self.check_passed(&attempt_record) {
+                        Ok(passed) => (passed, None),
+                        Err(error) => (false, Some(error.to_string())),
+                    };
                     attempt_record.check_passed = Some(passed);
+                    attempt_record.check_error = check_error.clone();
 
                     if checkpointing {
                         let checkpoint = checkpoint(
@@ -587,9 +673,9 @@ impl Loop {
                             attempt,
                             running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                             execution.output.session.as_ref().or(session.as_ref()),
-                            &prompt,
+                            &current_prompt,
                             Some(&execution.output),
-                            execution.failure.clone(),
+                            execution.failure.clone().or_else(|| check_error.clone()),
                             Some(passed),
                         );
                         store.save(&checkpoint)?;
@@ -597,6 +683,13 @@ impl Loop {
                         last_checkpoint = Some(checkpoint);
                     }
 
+                    if let Some(hook) = &self.on_end {
+                        hook(&attempt_record);
+                    }
+                    let next_prompt = self
+                        .prompt_fn
+                        .as_ref()
+                        .and_then(|prompt_fn| prompt_fn(&attempt_record));
                     attempts.push(attempt_record);
                     completed += 1;
                     last_finished_attempt = attempt;
@@ -606,6 +699,13 @@ impl Loop {
                             checkpoint: last_checkpoint,
                         });
                     }
+                    if let Some(error) = check_error {
+                        return Ok(LoopOutcome::Failed {
+                            attempts,
+                            checkpoint: last_checkpoint,
+                            reason: LoopFailure::CheckError(error),
+                        });
+                    }
                     if execution.failure.is_some() && self.options.stop_on_run_error {
                         return Ok(LoopOutcome::Failed {
                             attempts,
@@ -613,9 +713,17 @@ impl Loop {
                             reason: LoopFailure::RunError(execution.failure.unwrap_or_default()),
                         });
                     }
+                    if let Some(next_prompt) = next_prompt {
+                        current_prompt = next_prompt;
+                    }
+                    let delay = self
+                        .backoff
+                        .as_ref()
+                        .map(|backoff| backoff(attempt))
+                        .unwrap_or(self.options.retry_delay);
                     attempt = attempt.saturating_add(1);
-                    if !self.options.retry_delay.is_zero() {
-                        std::thread::sleep(self.options.retry_delay);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
                     }
                 }
                 Err(error) => {
@@ -625,12 +733,17 @@ impl Loop {
                         output: None,
                         error: Some(message.clone()),
                         check_passed: None,
+                        check_error: None,
                         checkpoint_id: running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                         started_at,
                         finished_at,
                     };
-                    let passed = self.check_passed(&attempt_record);
+                    let (passed, check_error) = match self.check_passed(&attempt_record) {
+                        Ok(passed) => (passed, None),
+                        Err(error) => (false, Some(error.to_string())),
+                    };
                     attempt_record.check_passed = Some(passed);
+                    attempt_record.check_error = check_error.clone();
 
                     if checkpointing {
                         let checkpoint = checkpoint(
@@ -643,7 +756,7 @@ impl Loop {
                             attempt,
                             running.as_ref().map(|checkpoint| checkpoint.id.clone()),
                             session.as_ref(),
-                            &prompt,
+                            &current_prompt,
                             None,
                             Some(message.clone()),
                             Some(passed),
@@ -653,6 +766,13 @@ impl Loop {
                         last_checkpoint = Some(checkpoint);
                     }
 
+                    if let Some(hook) = &self.on_end {
+                        hook(&attempt_record);
+                    }
+                    let next_prompt = self
+                        .prompt_fn
+                        .as_ref()
+                        .and_then(|prompt_fn| prompt_fn(&attempt_record));
                     attempts.push(attempt_record);
                     completed += 1;
                     last_finished_attempt = attempt;
@@ -662,6 +782,13 @@ impl Loop {
                             checkpoint: last_checkpoint,
                         });
                     }
+                    if let Some(error) = check_error {
+                        return Ok(LoopOutcome::Failed {
+                            attempts,
+                            checkpoint: last_checkpoint,
+                            reason: LoopFailure::CheckError(error),
+                        });
+                    }
                     if self.options.stop_on_run_error {
                         return Ok(LoopOutcome::Failed {
                             attempts,
@@ -669,9 +796,17 @@ impl Loop {
                             reason: LoopFailure::RunError(message),
                         });
                     }
+                    if let Some(next_prompt) = next_prompt {
+                        current_prompt = next_prompt;
+                    }
+                    let delay = self
+                        .backoff
+                        .as_ref()
+                        .map(|backoff| backoff(attempt))
+                        .unwrap_or(self.options.retry_delay);
                     attempt = attempt.saturating_add(1);
-                    if !self.options.retry_delay.is_zero() {
-                        std::thread::sleep(self.options.retry_delay);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
                     }
                 }
             }
@@ -687,7 +822,7 @@ impl Loop {
                     .map(|checkpoint| checkpoint.id.clone())
                     .or(parent_id),
                 session.as_ref(),
-                &prompt,
+                &current_prompt,
                 None,
                 Some("attempt limit reached".into()),
                 None,

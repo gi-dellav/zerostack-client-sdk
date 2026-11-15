@@ -50,6 +50,15 @@ impl AsyncAgent {
         self
     }
 
+    /// Use a custom checkpoint backend.
+    pub fn with_checkpoint_store(
+        mut self,
+        store: std::sync::Arc<dyn crate::agent::CheckpointStore>,
+    ) -> Self {
+        self.agent = self.agent.with_checkpoint_store(store);
+        self
+    }
+
     /// Disable checkpoint writes while keeping the rest of the agent API.
     pub fn without_checkpoints(mut self) -> Self {
         self.agent = self.agent.without_checkpoints();
@@ -76,14 +85,25 @@ impl AsyncAgent {
         self.agent.checkpoints_enabled()
     }
 
-    /// The checkpoint store this agent uses.
+    /// The filesystem checkpoint store this agent would use.
     pub fn checkpoints(&self) -> AgentCheckpoints {
         self.agent.checkpoints()
     }
 
-    /// The async session store resolved from this agent's child environment.
+    /// The checkpoint backend this agent uses.
+    pub fn checkpoint_store(&self) -> std::sync::Arc<dyn crate::agent::CheckpointStore> {
+        self.agent.checkpoint_store()
+    }
+
+    /// Use a custom session store for lookup, resume, and correlation.
+    pub fn with_session_store(mut self, store: crate::sessions::SessionStore) -> Self {
+        self.agent = self.agent.with_session_store(store);
+        self
+    }
+
+    /// The async session store used by this agent.
     pub fn sessions(&self) -> AsyncSessionStore {
-        AsyncSessionStore::for_command(self.agent.command())
+        AsyncSessionStore::from_store(self.agent.sessions())
     }
 
     /// Load a session by exact id or by an id prefix/name.
@@ -194,6 +214,23 @@ impl AsyncAgent {
         AsyncLoop::new(self.clone(), check).run(prompt).await
     }
 
+    /// Run the agent until a fallible synchronous check passes.
+    pub async fn try_run_loop<F>(&self, prompt: &str, check: F) -> Result<LoopOutcome>
+    where
+        F: Fn(&LoopAttempt) -> Result<bool> + Send + Sync + 'static,
+    {
+        AsyncLoop::try_new(self.clone(), check).run(prompt).await
+    }
+
+    /// Run the agent until an async check passes.
+    pub async fn run_loop_async<F, Fut>(&self, prompt: &str, check: F) -> Result<LoopOutcome>
+    where
+        F: Fn(LoopAttempt) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<bool>> + Send + 'static,
+    {
+        AsyncLoop::new_async(self.clone(), check).run(prompt).await
+    }
+
     /// Run one attempt through an [`AsyncFleet`].
     pub async fn run_in_fleet(&self, fleet: &mut AsyncFleet, prompt: &str) -> Result<AgentOutput> {
         fleet.run_agent(self, prompt).await
@@ -208,12 +245,12 @@ impl AsyncAgent {
     }
 
     pub(crate) async fn save_checkpoint_async(&self, checkpoint: AgentCheckpoint) -> Result<()> {
-        let store = self.agent.checkpoints();
+        let store = self.agent.checkpoint_store();
         blocking(move || store.save(&checkpoint)).await
     }
 
     pub(crate) async fn load_checkpoint(&self, checkpoint_id: &str) -> Result<AgentCheckpoint> {
-        let store = self.agent.checkpoints();
+        let store = self.agent.checkpoint_store();
         let id = checkpoint_id.to_string();
         blocking(move || store.load(&id)).await
     }

@@ -394,7 +394,7 @@ mod fallback {
         pub fn bind(path: impl Into<PathBuf>) -> Result<Self> {
             let _ = path.into();
             Err(Error::Unsupported {
-                feature: "status signals",
+                feature: "status signals".into(),
                 hint: "the --status-socket protocol requires Unix domain sockets".into(),
             })
         }
@@ -420,7 +420,7 @@ mod fallback {
             }
             let _ = timeout;
             Err(Error::Unsupported {
-                feature: "status signals",
+                feature: "status signals".into(),
                 hint: "the --status-socket protocol requires Unix domain sockets".into(),
             })
         }

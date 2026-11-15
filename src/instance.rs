@@ -1,16 +1,18 @@
 //! One managed `zerostack` process: spawn, observe, collect output, stop.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStdin, Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::binary::Preflight;
 use crate::status::{InstanceState, Signal, StatusListener};
 use crate::sync::{lock as lock_mutex, wait_timeout};
 use crate::{Command, Error, Result};
@@ -142,14 +144,16 @@ struct OutputBus {
     observer: Option<OutputObserver>,
     subscribers: Mutex<Vec<SyncSender<OutputEvent>>>,
     closed: AtomicBool,
+    capacity: usize,
 }
 
 impl OutputBus {
-    fn new(observer: Option<OutputObserver>) -> Arc<Self> {
+    fn new(observer: Option<OutputObserver>, capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             observer,
             subscribers: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
+            capacity: capacity.max(1),
         })
     }
 
@@ -158,7 +162,7 @@ impl OutputBus {
     }
 
     fn subscribe(&self) -> Receiver<OutputEvent> {
-        let (tx, rx) = mpsc::sync_channel(1024);
+        let (tx, rx) = mpsc::sync_channel(self.capacity);
         lock_mutex(&self.subscribers).push(tx);
         rx
     }
@@ -196,6 +200,88 @@ pub enum Capture {
         /// Directory for the capture files; created on spawn.
         dir: PathBuf,
     },
+    /// Streams through the pipe readers while also writing the same bytes to
+    /// `<dir>/<instance-id>.stdout` and `.stderr`.
+    ///
+    /// Live output events and the in-memory capture cap work exactly as with
+    /// [`Capture::Piped`]. Files follow the same create-new and permission
+    /// rules as [`Capture::Files`].
+    Tee {
+        /// Directory for the capture files; created on spawn.
+        dir: PathBuf,
+    },
+}
+
+/// How the child's stdin should be connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StdinMode {
+    /// `/dev/null` (or `NUL`).
+    Null,
+    /// The SDK process's stdin.
+    Inherit,
+    /// A writable pipe exposed through [`Instance::stdin`].
+    Piped,
+}
+
+/// A callback that can adjust the `std::process::Command` immediately before spawn.
+///
+/// This is the escape hatch for platform-specific setup such as `pre_exec`,
+/// resource limits, or extra stdio configuration. The SDK has already applied
+/// its argv, environment and capture settings when the hook runs; changing
+/// stdout/stderr here can break output capture.
+#[derive(Clone)]
+pub struct SpawnHook(Arc<dyn Fn(&mut StdCommand) + Send + Sync>);
+
+impl SpawnHook {
+    /// Build a hook from a closure.
+    pub fn new<F>(hook: F) -> Self
+    where
+        F: Fn(&mut StdCommand) + Send + Sync + 'static,
+    {
+        Self(Arc::new(hook))
+    }
+
+    pub(crate) fn call(&self, command: &mut StdCommand) {
+        (self.0)(command);
+    }
+}
+
+impl fmt::Debug for SpawnHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SpawnHook")
+    }
+}
+
+/// A callback that can adjust the Tokio command immediately before spawn.
+///
+/// The async counterpart of [`SpawnHook`]; use it for `pre_exec` or other
+/// platform hooks. Changing stdio here can break output capture.
+#[cfg(feature = "async")]
+#[derive(Clone)]
+pub struct AsyncSpawnHook(Arc<dyn Fn(&mut tokio::process::Command) + Send + Sync>);
+
+#[cfg(feature = "async")]
+impl AsyncSpawnHook {
+    /// Build a hook from a closure.
+    pub fn new<F>(hook: F) -> Self
+    where
+        F: Fn(&mut tokio::process::Command) + Send + Sync + 'static,
+    {
+        Self(Arc::new(hook))
+    }
+
+    pub(crate) fn call(&self, command: &mut tokio::process::Command) {
+        (self.0)(command);
+    }
+}
+
+#[cfg(feature = "async")]
+impl fmt::Debug for AsyncSpawnHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AsyncSpawnHook")
+    }
 }
 
 /// Per-instance spawn settings.
@@ -220,12 +306,39 @@ pub struct SpawnOptions {
     /// Pre-assigned id (default: minted at spawn). Lets a manager know the id
     /// before the process starts, e.g. to derive socket and session names.
     pub id: Option<InstanceId>,
-    /// Called for every stdout/stderr chunk while `Capture::Piped` is active.
+    /// How much binary probing to run before spawning.
+    ///
+    /// [`Preflight::Off`] is not recommended: unsupported flags and old
+    /// binaries then fail after spawn instead of before it.
+    pub preflight: Preflight,
+    /// Called for every stdout/stderr chunk while `Capture::Piped` or
+    /// `Capture::Tee` is active.
     ///
     /// Live events are not produced for `Capture::Files`: the child writes
     /// directly to the capture files, so there is no reader thread to observe.
     #[serde(skip)]
     pub output_observer: Option<OutputObserver>,
+    /// Override the child's stdin connection.
+    ///
+    /// `None` keeps the command's own policy (`/dev/null` by default,
+    /// [`Command::inherit_stdin`](crate::Command::inherit_stdin) when set).
+    pub stdin: Option<StdinMode>,
+    /// Live-output subscriber queue bound. A slow subscriber drops chunks
+    /// instead of stalling the reader.
+    pub output_buffer: usize,
+    /// Extra environment variables applied after the command's environment.
+    #[serde(skip)]
+    pub envs: Vec<(OsString, OsString)>,
+    /// Environment variables removed from the inherited environment.
+    #[serde(skip)]
+    pub env_remove: Vec<OsString>,
+    /// Adjust the `std::process::Command` immediately before spawn.
+    #[serde(skip)]
+    pub spawn_hook: Option<SpawnHook>,
+    /// Adjust the Tokio command immediately before spawn.
+    #[cfg(feature = "async")]
+    #[serde(skip)]
+    pub async_spawn_hook: Option<AsyncSpawnHook>,
 }
 
 impl Default for SpawnOptions {
@@ -238,7 +351,15 @@ impl Default for SpawnOptions {
             termination_grace: Duration::from_secs(5),
             output_drain_timeout: Duration::from_secs(2),
             id: None,
+            preflight: Preflight::Full,
             output_observer: None,
+            stdin: None,
+            output_buffer: 1024,
+            envs: Vec::new(),
+            env_remove: Vec::new(),
+            spawn_hook: None,
+            #[cfg(feature = "async")]
+            async_spawn_hook: None,
         }
     }
 }
@@ -267,6 +388,15 @@ impl SpawnOptions {
         self
     }
 
+    /// Choose how much binary probing to run before spawning.
+    ///
+    /// [`Preflight::Off`] is available for forks and wrappers but is not
+    /// recommended; the default is [`Preflight::Full`].
+    pub fn preflight(mut self, preflight: Preflight) -> Self {
+        self.preflight = preflight;
+        self
+    }
+
     /// Set how long output readers may wait for EOF after exit.
     pub fn output_drain_timeout(mut self, timeout: Duration) -> Self {
         self.output_drain_timeout = timeout;
@@ -276,6 +406,67 @@ impl SpawnOptions {
     /// Capture to files under `dir`.
     pub fn files_in(mut self, dir: impl Into<PathBuf>) -> Self {
         self.capture = Capture::Files { dir: dir.into() };
+        self
+    }
+
+    /// Stream output and write copies to files under `dir`.
+    pub fn tee_to(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.capture = Capture::Tee { dir: dir.into() };
+        self
+    }
+
+    /// Set the output capture strategy.
+    pub fn capture(mut self, capture: Capture) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    /// Set the per-stream in-memory capture cap.
+    pub fn max_output_bytes(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+
+    /// Set the `SIGTERM` → `SIGKILL` grace period.
+    pub fn termination_grace(mut self, grace: Duration) -> Self {
+        self.termination_grace = grace;
+        self
+    }
+
+    /// Override the child's stdin connection.
+    pub fn stdin(mut self, mode: StdinMode) -> Self {
+        self.stdin = Some(mode);
+        self
+    }
+
+    /// Set the live-output subscriber queue bound.
+    pub fn output_buffer(mut self, events: usize) -> Self {
+        self.output_buffer = events.max(1);
+        self
+    }
+
+    /// Add one child environment variable, overriding the command's value.
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+
+    /// Remove one variable from the child environment.
+    pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
+        self.env_remove.push(key.into());
+        self
+    }
+
+    /// Adjust the `std::process::Command` immediately before spawn.
+    pub fn spawn_hook(mut self, hook: SpawnHook) -> Self {
+        self.spawn_hook = Some(hook);
+        self
+    }
+
+    /// Adjust the Tokio command immediately before spawn.
+    #[cfg(feature = "async")]
+    pub fn async_spawn_hook(mut self, hook: AsyncSpawnHook) -> Self {
+        self.async_spawn_hook = Some(hook);
         self
     }
 
@@ -347,6 +538,7 @@ pub struct Instance {
     id: InstanceId,
     pid: u32,
     child: Option<Child>,
+    stdin: Option<ChildStdin>,
     stdout: Sink,
     stderr: Sink,
     status: Option<StatusListener>,
@@ -374,8 +566,16 @@ impl Instance {
                 id.as_str()
             )));
         }
-        let events = OutputBus::new(opts.output_observer.take());
+        let events = OutputBus::new(opts.output_observer.take(), opts.output_buffer);
         let mut command = command.clone();
+
+        #[cfg(not(unix))]
+        if opts.status_socket.is_some() || command.has_flag("--status-socket") {
+            return Err(Error::Unsupported {
+                feature: "status signals".into(),
+                hint: "the --status-socket protocol requires Unix domain sockets".into(),
+            });
+        }
 
         let session_name = match &opts.session_name {
             Some(name) => {
@@ -406,10 +606,10 @@ impl Instance {
             }
         };
 
-        // Full preflight: validity, minimum version, and feature-gated flags
+        // Preflight: validity, minimum version, and feature-gated flags
         // (including the status socket added above). A `Binary` retained by
         // `Command::new` reuses its probe cache.
-        command.check_binary()?;
+        command.check_binary_with(opts.preflight)?;
 
         let mut std_command = command.std_command()?;
         #[cfg(unix)]
@@ -417,10 +617,24 @@ impl Instance {
             use std::os::unix::process::CommandExt;
             std_command.process_group(0);
         }
+        if let Some(mode) = opts.stdin {
+            std_command.stdin(match mode {
+                StdinMode::Null => Stdio::null(),
+                StdinMode::Inherit => Stdio::inherit(),
+                StdinMode::Piped => Stdio::piped(),
+            });
+        }
+        for key in &opts.env_remove {
+            std_command.env_remove(key);
+        }
+        for (key, value) in &opts.envs {
+            std_command.env(key, value);
+        }
         let cap = opts.max_output_bytes;
 
         std_command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut capture_files = None;
+        let mut tee_files = None;
         match &opts.capture {
             Capture::Piped => {}
             Capture::Files { dir } => {
@@ -439,19 +653,47 @@ impl Instance {
                 std_command.stderr(Stdio::from(err_file));
                 capture_files = Some((out_path, err_path));
             }
+            Capture::Tee { dir } => {
+                create_capture_dir(dir)?;
+                let out_path = dir.join(format!("{id}.stdout"));
+                let err_path = dir.join(format!("{id}.stderr"));
+                let out_file = create_capture_file(&out_path)?;
+                let err_file = match create_capture_file(&err_path) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&out_path);
+                        return Err(Error::Io(e));
+                    }
+                };
+                tee_files = Some((out_file, err_file));
+            }
+        }
+
+        if let Some(hook) = &opts.spawn_hook {
+            hook.call(&mut std_command);
         }
 
         let mut child = std_command.spawn().map_err(Error::Spawn)?;
         let pid = child.id();
+        let stdin = if opts.stdin == Some(StdinMode::Piped) {
+            child.stdin.take()
+        } else {
+            None
+        };
 
         let (stdout, stderr) = match capture_files {
             Some((out_path, err_path)) => (Sink::file(out_path, cap), Sink::file(err_path, cap)),
             None => {
+                let (stdout_tee, stderr_tee) = match tee_files {
+                    Some((out_file, err_file)) => (Some(out_file), Some(err_file)),
+                    None => (None, None),
+                };
                 let stdout = match Sink::pipe(
                     child.stdout.take(),
                     cap,
                     Stream::Stdout,
                     Arc::clone(&events),
+                    stdout_tee,
                 ) {
                     Ok(sink) => sink,
                     Err(e) => {
@@ -464,6 +706,7 @@ impl Instance {
                     cap,
                     Stream::Stderr,
                     Arc::clone(&events),
+                    stderr_tee,
                 ) {
                     Ok(sink) => sink,
                     Err(e) => {
@@ -479,6 +722,7 @@ impl Instance {
             id,
             pid,
             child: Some(child),
+            stdin,
             stdout,
             stderr,
             status,
@@ -490,6 +734,36 @@ impl Instance {
             drain_timeout: opts.output_drain_timeout,
             events,
         })
+    }
+
+    /// A writable handle to the child's stdin, when [`StdinMode::Piped`] was
+    /// requested and the pipe has not been taken.
+    pub fn stdin(&mut self) -> Option<&mut ChildStdin> {
+        self.stdin.as_mut()
+    }
+
+    /// Take the child's stdin handle, transferring ownership to the caller.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
+    /// Write bytes to the child's stdin.
+    ///
+    /// Returns [`Error::InvalidArgs`] when stdin was not piped or has already
+    /// been taken.
+    pub fn write_stdin(&mut self, data: impl AsRef<[u8]>) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| Error::InvalidArgs("stdin is not piped; use StdinMode::Piped".into()))?;
+        stdin.write_all(data.as_ref())?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    /// Close the child's stdin pipe without taking the handle.
+    pub fn close_stdin(&mut self) {
+        self.stdin.take();
     }
 
     /// SDK-side id.
@@ -744,6 +1018,7 @@ pub(crate) fn kill_group(pid: u32, signal: i32) -> bool {
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 pub(crate) fn kill_group(_pid: u32, _signal: i32) -> bool {
     false
 }
@@ -809,13 +1084,14 @@ impl Sink {
         cap: usize,
         stream: Stream,
         events: Arc<OutputBus>,
+        tee: Option<File>,
     ) -> std::io::Result<Self>
     where
         R: Read + Send + 'static,
     {
         Ok(Self {
             pipe: match reader {
-                Some(reader) => Some(Pipe::spawn(reader, cap, stream, events)?),
+                Some(reader) => Some(Pipe::spawn(reader, cap, stream, events, tee)?),
                 None => None,
             },
             file: None,
@@ -928,6 +1204,7 @@ impl Pipe {
         cap: usize,
         stream: Stream,
         events: Arc<OutputBus>,
+        mut tee: Option<File>,
     ) -> std::io::Result<Self>
     where
         R: Read + Send + 'static,
@@ -945,6 +1222,11 @@ impl Pipe {
                     match reader.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(n) => {
+                            if let Some(file) = tee.as_mut()
+                                && let Err(_) = file.write_all(&chunk[..n])
+                            {
+                                failed = true;
+                            }
                             pending.extend_from_slice(&chunk[..n]);
                             if let Some(text) = decode_utf8(&mut pending, false) {
                                 events.publish(OutputEvent { stream, text });
@@ -1080,8 +1362,8 @@ mod tests {
     #[test]
     fn pipe_reads_are_bounded_when_the_writer_never_closes() {
         let (tx, rx) = mpsc::channel();
-        let events = OutputBus::new(None);
-        let pipe = Pipe::spawn(BlockingReader(rx), 16, Stream::Stdout, events).unwrap();
+        let events = OutputBus::new(None, 16);
+        let pipe = Pipe::spawn(BlockingReader(rx), 16, Stream::Stdout, events, None).unwrap();
 
         let started = Instant::now();
         let (out, truncated) = pipe.read_until(Instant::now() + Duration::from_millis(50));

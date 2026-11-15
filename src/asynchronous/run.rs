@@ -135,6 +135,39 @@ impl AsyncRun {
         Self::print_session_with_options(&command, prompt, &options).await
     }
 
+    /// Run an already-built command, without appending a prompt.
+    ///
+    /// The command is used as-is; the SDK only spawns, waits, and captures
+    /// output. A non-zero exit is returned as [`Error::Exit`]; use
+    /// [`AsyncRun::execute_allow_failure`] to inspect it as data.
+    pub async fn execute(command: &Command, options: &RunOptions) -> Result<PrintOutput> {
+        Self::execute_inner(command, options, true).await
+    }
+
+    /// [`AsyncRun::execute`] that reports a non-zero exit in the output.
+    pub async fn execute_allow_failure(
+        command: &Command,
+        options: &RunOptions,
+    ) -> Result<PrintOutput> {
+        Self::execute_inner(command, options, false).await
+    }
+
+    async fn execute_inner(
+        command: &Command,
+        options: &RunOptions,
+        fail_on_exit: bool,
+    ) -> Result<PrintOutput> {
+        let mut instance = AsyncInstance::spawn(command, options.spawn.clone()).await?;
+        let (status, output) = instance.wait_output(Some(options.timeout)).await?;
+        if fail_on_exit && !status.success {
+            return Err(Error::Exit {
+                code: status.code,
+                stderr_tail: tail(&output.stderr),
+            });
+        }
+        Ok(PrintOutput::from_parts(status, output))
+    }
+
     /// Run a shell command through zerostack's `!<cmd>` path.
     pub async fn shell(command: &Command, shell_command: &str) -> Result<PrintOutput> {
         Self::print(command, &format!("!{shell_command}")).await
@@ -181,7 +214,10 @@ impl AsyncRun {
         let command = command.clone().print().message(prompt);
         let mut spawn = options.spawn.clone();
 
-        let store = AsyncSessionStore::for_command(&command);
+        let store = match &options.session_store {
+            Some(store) => AsyncSessionStore::from_store(store.clone()),
+            None => AsyncSessionStore::for_command(&command),
+        };
         let session_enabled = want_session && !command.has_flag("--no-session");
         let resuming = command.has_flag("--session");
         let continuing = !resuming && command.has_flag("--continue");

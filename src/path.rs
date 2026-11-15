@@ -22,6 +22,7 @@ pub(crate) fn is_safe_component(value: &str) -> bool {
 /// `sockaddr_un::sun_path` is small (104 bytes on macOS/BSD, 108 on Linux),
 /// and `std::env::temp_dir()` is often `/var/folders/...` on macOS. Prefer
 /// `/tmp` so generated socket paths stay well under the limit.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn short_temp_root() -> PathBuf {
     #[cfg(unix)]
     {

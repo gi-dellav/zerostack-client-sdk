@@ -98,7 +98,16 @@ impl AsyncConversation {
 
     /// Replace the per-turn run options.
     pub fn with_options(mut self, options: RunOptions) -> Self {
+        if let Some(store) = &options.session_store {
+            self.store = AsyncSessionStore::from_store(store.clone());
+        }
         self.options = options;
+        self
+    }
+
+    /// Use a custom session store for lookup and resume.
+    pub fn with_session_store(mut self, store: crate::sessions::SessionStore) -> Self {
+        self.store = AsyncSessionStore::from_store(store);
         self
     }
 

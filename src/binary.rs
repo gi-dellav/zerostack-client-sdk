@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -18,6 +19,31 @@ pub const MIN_ZEROSTACK_VERSION: &str = "1.8.0";
 /// The upstream zerostack installation script.
 pub const INSTALL_SCRIPT_URL: &str =
     "https://raw.githubusercontent.com/gi-dellav/zerostack/main/install.sh";
+
+/// How much of the automatic spawn preflight to run.
+///
+/// The default is [`Preflight::Full`]. Relaxing it is useful for forks,
+/// wrappers, and builds whose version string is not parseable, but it gives up
+/// the SDK's guarantee that a command only starts when the binary supports it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Preflight {
+    /// Validate the command, enforce the binary's minimum version, and check
+    /// every known feature-gated flag. The default.
+    #[default]
+    Full,
+    /// Validate the command and enforce the minimum version, but do not check
+    /// feature-gated flags.
+    VersionOnly,
+    /// Only validate the command locally; never probe the binary.
+    ///
+    /// This is not recommended: an unsupported flag or an old binary fails when
+    /// the child parses its arguments instead of before spawn.
+    Off,
+}
 
 /// What a `zerostack` build advertises in `--help`.
 ///
@@ -75,12 +101,12 @@ impl Capabilities {
     }
 
     /// Fail unless the build supports `flag`, naming the Cargo feature to rebuild with.
-    pub fn require(&self, flag: &str, feature: &'static str) -> Result<()> {
+    pub fn require(&self, flag: &str, feature: &str) -> Result<()> {
         if self.has(flag) {
             return Ok(());
         }
         Err(Error::Unsupported {
-            feature,
+            feature: feature.to_string(),
             hint: format!(
                 "rebuild zerostack with `cargo install zerostack --features {feature}` \
                  (missing CLI flag {flag})"
@@ -90,23 +116,32 @@ impl Capabilities {
 
     /// Fail unless this build is at least [`MIN_ZEROSTACK_VERSION`].
     pub fn ensure_min_version(&self) -> Result<()> {
+        self.ensure_min_version_at_least(MIN_ZEROSTACK_VERSION)
+    }
+
+    /// Fail unless this build is at least `minimum`.
+    pub fn ensure_min_version_at_least(&self, minimum: &str) -> Result<()> {
         let Some(found) = self.version.as_deref() else {
             return Err(Error::Unsupported {
-                feature: "zerostack-version",
+                feature: "zerostack-version".into(),
                 hint: format!(
                     "could not determine the zerostack version; \
-                     this SDK requires zerostack >= {MIN_ZEROSTACK_VERSION}"
+                     this SDK requires zerostack >= {minimum}"
                 ),
             });
         };
-        if version_at_least(found, MIN_ZEROSTACK_VERSION) {
+        if version_at_least(found, minimum) {
             return Ok(());
         }
         Err(Error::Unsupported {
-            feature: "zerostack-version",
-            hint: format!("this SDK requires zerostack >= {MIN_ZEROSTACK_VERSION}, found {found}"),
+            feature: "zerostack-version".into(),
+            hint: format!("this SDK requires zerostack >= {minimum}, found {found}"),
         })
     }
+}
+
+fn default_min_version() -> Option<String> {
+    Some(MIN_ZEROSTACK_VERSION.to_string())
 }
 
 /// A resolved `zerostack` executable, plus cached `--help`/`--version` probes.
@@ -117,6 +152,9 @@ pub struct Binary {
     caps: Arc<OnceLock<Capabilities>>,
     #[serde(skip)]
     version: Arc<OnceLock<String>>,
+    /// Minimum version enforced by preflight; `None` disables the check.
+    #[serde(default = "default_min_version")]
+    min_version: Option<String>,
 }
 
 impl Binary {
@@ -126,6 +164,45 @@ impl Binary {
             path: path.into(),
             caps: Arc::new(OnceLock::new()),
             version: Arc::new(OnceLock::new()),
+            min_version: default_min_version(),
+        }
+    }
+
+    /// Override the minimum version enforced by preflight.
+    pub fn with_min_version(mut self, version: impl Into<String>) -> Self {
+        self.min_version = Some(version.into());
+        self
+    }
+
+    /// Disable the minimum-version check.
+    ///
+    /// Not recommended for normal upstream binaries; intended for forks and
+    /// wrappers that cannot report a parseable version.
+    pub fn without_version_check(mut self) -> Self {
+        self.min_version = None;
+        self
+    }
+
+    /// The minimum version enforced by preflight, if any.
+    pub fn min_version(&self) -> Option<&str> {
+        self.min_version.as_deref()
+    }
+
+    /// Build a binary with pre-probed capabilities, skipping `--help`/`--version`.
+    ///
+    /// The cached version is taken from `capabilities.version`.
+    pub fn from_capabilities(path: impl Into<PathBuf>, capabilities: Capabilities) -> Self {
+        let caps = Arc::new(OnceLock::new());
+        let version = Arc::new(OnceLock::new());
+        if let Some(value) = &capabilities.version {
+            let _ = version.set(value.clone());
+        }
+        let _ = caps.set(capabilities);
+        Self {
+            path: path.into(),
+            caps,
+            version,
+            min_version: default_min_version(),
         }
     }
 
@@ -137,8 +214,25 @@ impl Binary {
             return Ok(Self::at(PathBuf::from(raw)));
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(EXE_NAME);
+        Self::discover_with(ENV_BIN, std::env::split_paths(&path))
+    }
+
+    /// Resolve `env_var` (when set), else the first executable in `search_paths`.
+    ///
+    /// Unlike [`Binary::discover`], this never consults `PATH` unless the caller
+    /// passes it. `env_var` is ignored when empty.
+    pub fn discover_with<P, I>(env_var: &str, search_paths: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        if let Some(raw) = std::env::var_os(env_var)
+            && !raw.is_empty()
+        {
+            return Ok(Self::at(PathBuf::from(raw)));
+        }
+        for dir in search_paths {
+            let candidate = dir.into().join(EXE_NAME);
             if is_executable(&candidate) {
                 return Ok(Self::at(candidate));
             }
@@ -182,15 +276,37 @@ impl Binary {
             .map_err(|e| Error::Install(format!("installer task failed: {e}")))?
     }
 
+    /// Install from an explicit installer script URL into `dir`.
+    ///
+    /// The script is downloaded with `curl` and run with `bash`, so this still
+    /// executes remote code. Use a pinned, trusted URL when reproducibility
+    /// matters.
+    pub fn install_from_script(script_url: &str, dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::install_with_script(script_url, &dir.into())
+    }
+
+    /// Async form of [`Binary::install_from_script`].
+    #[cfg(feature = "async")]
+    pub async fn install_from_script_async(
+        script_url: impl Into<String>,
+        dir: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let script_url = script_url.into();
+        let dir = dir.into();
+        tokio::task::spawn_blocking(move || Self::install_with_script(&script_url, &dir))
+            .await
+            .map_err(|e| Error::Install(format!("installer task failed: {e}")))?
+    }
+
     /// Run the installer script at `script_url`, installing into `dir`.
     pub(crate) fn install_with_script(script_url: &str, dir: &Path) -> Result<Self> {
         #[cfg(not(unix))]
         {
             let _ = (script_url, dir);
-            return Err(Error::Unsupported {
-                feature: "zerostack installer",
+            Err(Error::Unsupported {
+                feature: "zerostack installer".into(),
                 hint: "the upstream install script supports Linux and macOS only".into(),
-            });
+            })
         }
         #[cfg(unix)]
         {

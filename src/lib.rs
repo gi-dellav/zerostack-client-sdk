@@ -3,16 +3,16 @@
 //! Three layers, each usable on its own:
 //!
 //! * [`Binary`] + [`Command`] — find the executable, probe its
-//!   [`Capabilities`](crate::binary::Capabilities),
+//!   [`Capabilities`],
 //!   build a typed command line, and preflight feature-gated flags.
-//! * [`Instance`](crate::instance::Instance) — spawn, observe run state through `--status-socket`, stream
+//! * [`Instance`] — spawn, observe run state through `--status-socket`, stream
 //!   live output, capture output, stop cleanly. [`Run`] wraps the common
 //!   one-shot `-p` case, [`Fleet`] manages many instances at once, and
 //!   [`Conversation`] keeps a multi-turn session across runs.
 //! * [`Agent`] — a named, checkpointed wrapper around a command. It records
 //!   per-attempt JSON checkpoints, exposes per-turn usage, resumes sessions,
 //!   and drives save→run→check retry loops through [`Loop`].
-//! * [`SessionStore`](crate::sessions::SessionStore) — read the session files those runs leave on disk,
+//! * [`SessionStore`] — read the session files those runs leave on disk,
 //!   including typed tool calls/results and token/cost totals.
 //!
 //! The SDK never drives the interactive TUI (it needs a terminal) and never
@@ -46,20 +46,23 @@
 //! The SDK's data types derive `Serialize`/`Deserialize`; session files are
 //! read with serde throughout.
 //!
-//! Supported platforms are Linux, macOS, FreeBSD, OpenBSD, NetBSD, and
-//! DragonFly BSD. Everything else is rejected at compile time.
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-)))]
-compile_error!(
-    "zerostack-client-sdk supports Linux, macOS, FreeBSD, OpenBSD, NetBSD, and DragonFly BSD only"
-);
+//! # Extension points
+//!
+//! * [`Command`] exposes raw argument builders, custom mode/permission flags,
+//!   flag removal, and [`Command::require_feature`] for forward compatibility.
+//! * [`Preflight`] controls automatic spawn checks. Relaxing it is supported
+//!   for forks and wrappers, but [`Preflight::Off`] is not recommended.
+//! * [`SpawnOptions`] can pipe stdin, tee output to files, add per-spawn
+//!   environment variables, and run a [`SpawnHook`] immediately before spawn.
+//! * [`SessionSource`] and [`CheckpointStore`] make session and checkpoint
+//!   persistence pluggable.
+//! * [`Client`] bundles a binary, base command, defaults, and stores.
+//! * [`Loop`] supports fallible checks, adaptive prompts, attempt hooks, and
+//!   backoff. The async API mirrors these through [`AsyncLoop`].
+//!
+//! The crate builds on every platform `std` supports. Status sockets,
+//! process-group shutdown, and the upstream installer return
+//! [`Error::Unsupported`] at runtime on non-Unix targets.
 
 mod error;
 mod path;
@@ -74,6 +77,7 @@ mod socket;
 
 pub mod agent;
 pub mod binary;
+pub mod client;
 pub mod command;
 pub mod conversation;
 pub mod fleet;
@@ -84,15 +88,29 @@ pub mod sessions;
 pub mod status;
 pub mod system_prompt;
 
-pub use agent::Agent;
-pub use binary::Binary;
-pub use command::{Command, Mode, PermissionMode};
+pub use agent::{
+    Agent, AgentCheckpoint, AgentCheckpointStatus, AgentCheckpoints, AgentOutput, CheckpointStore,
+    Usage,
+};
+pub use binary::{Binary, Capabilities, Preflight};
+pub use client::Client;
+pub use command::{ArgKind, ArgView, Command, Mode, PermissionMode};
 pub use conversation::Conversation;
 pub use error::{Error, Result};
-pub use fleet::Fleet;
-pub use r#loop::Loop;
-pub use run::{Run, RunOptions, SessionOutput};
+pub use fleet::{Fleet, FleetOptions};
+pub use instance::{
+    Capture, Instance, InstanceId, Output, OutputEvent, OutputObserver, SpawnHook, SpawnOptions,
+    StdinMode, Stream,
+};
+pub use r#loop::{Loop, LoopAttempt, LoopFailure, LoopOptions, LoopOutcome};
+pub use run::{PrintOutput, Run, RunOptions, SessionOutput};
+pub use sessions::{SessionRecord, SessionSource, SessionStore};
 pub use system_prompt::SystemPrompt;
 
 #[cfg(feature = "async")]
-pub use asynchronous::{AsyncAgent, AsyncConversation, AsyncFleet, AsyncLoop, AsyncRun};
+pub use asynchronous::{
+    AsyncAgent, AsyncConversation, AsyncFleet, AsyncInstance, AsyncLoop, AsyncRun,
+    AsyncSessionStore, AsyncStatusListener,
+};
+#[cfg(feature = "async")]
+pub use instance::AsyncSpawnHook;

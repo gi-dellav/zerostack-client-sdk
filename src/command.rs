@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
-use crate::binary::Capabilities;
+use crate::binary::{Capabilities, Preflight};
 use crate::sessions::SessionRecord;
 use crate::{Binary, Error, Result, SystemPrompt};
 
@@ -78,11 +78,48 @@ impl PermissionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum ArgKind {
+/// How one command-line argument is passed to the child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ArgKind {
+    /// A standalone flag token, such as `--verbose`.
     Flag,
+    /// The value of a long flag, rendered as `--flag=value`.
     Value,
+    /// A positional argument, such as the prompt.
     Positional,
+}
+
+/// A read-only view of one command-line argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArgView<'a> {
+    text: &'a OsStr,
+    secret: bool,
+    kind: ArgKind,
+    name: Option<&'a OsStr>,
+}
+
+impl<'a> ArgView<'a> {
+    /// The argument text (the value for [`ArgKind::Value`]).
+    pub fn text(&self) -> &'a OsStr {
+        self.text
+    }
+
+    /// Whether the value must be redacted in renderings.
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+
+    /// Argument kind.
+    pub fn kind(&self) -> ArgKind {
+        self.kind
+    }
+
+    /// The long flag a [`ArgKind::Value`] belongs to, if known.
+    pub fn flag(&self) -> Option<&'a OsStr> {
+        self.name
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -150,6 +187,10 @@ pub struct Command {
     env_clear: bool,
     inherit_stdin: bool,
     mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_mode: Option<OsString>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_features: Vec<(String, String)>,
     tools: Vec<String>,
     tools_value: Option<usize>,
     no_tools: bool,
@@ -174,6 +215,10 @@ struct CommandRepr {
     inherit_stdin: bool,
     #[serde(default)]
     mode: Mode,
+    #[serde(default)]
+    custom_mode: Option<OsString>,
+    #[serde(default)]
+    required_features: Vec<(String, String)>,
     #[serde(default)]
     tools: Vec<String>,
     #[serde(default)]
@@ -201,10 +246,8 @@ impl TryFrom<CommandRepr> for Command {
         let mut indexes = Vec::new();
         if let Some(index) = repr.permission_index {
             let arg = indexed_arg("permission_index", index, &repr.args)?;
-            if arg.kind != ArgKind::Flag || !is_permission_flag(&arg.text) {
-                return Err(format!(
-                    "permission_index {index} does not point to a permission flag"
-                ));
+            if arg.kind != ArgKind::Flag || !arg.text.to_string_lossy().starts_with('-') {
+                return Err(format!("permission_index {index} does not point to a flag"));
             }
             indexes.push(("permission_index", index));
         }
@@ -252,6 +295,8 @@ impl TryFrom<CommandRepr> for Command {
             env_clear: repr.env_clear,
             inherit_stdin: repr.inherit_stdin,
             mode: repr.mode,
+            custom_mode: repr.custom_mode,
+            required_features: repr.required_features,
             tools: repr.tools,
             tools_value: repr.tools_value,
             no_tools: repr.no_tools,
@@ -301,17 +346,11 @@ fn adjust_index(index: &mut Option<usize>, removed: usize) {
     }
 }
 
-fn is_permission_flag(value: &OsStr) -> bool {
-    [
-        PermissionMode::Restrictive,
-        PermissionMode::ReadOnly,
-        PermissionMode::Guarded,
-        PermissionMode::AcceptAll,
-        PermissionMode::Yolo,
-        PermissionMode::DangerouslySkipPermissions,
-    ]
-    .into_iter()
-    .any(|mode| OsStr::new(mode.flag()) == value)
+fn normalized_flag(flag: &OsStr) -> OsString {
+    let mut normalized = OsString::from("--");
+    let text = flag.to_string_lossy();
+    normalized.push(text.strip_prefix("--").unwrap_or(&text));
+    normalized
 }
 
 impl Command {
@@ -339,6 +378,8 @@ impl Command {
             env_clear: false,
             inherit_stdin: false,
             mode: Mode::default(),
+            custom_mode: None,
+            required_features: Vec::new(),
             tools: Vec::new(),
             tools_value: None,
             no_tools: false,
@@ -361,18 +402,62 @@ impl Command {
         self.mode
     }
 
+    /// Custom mode flag set by [`Command::custom_mode`], if any.
+    pub fn custom_mode_value(&self) -> Option<&OsStr> {
+        self.custom_mode.as_deref()
+    }
+
     // --- generic escape hatches -------------------------------------------
 
-    /// Append one raw argument, exactly as written.
+    /// Append one raw flag token, exactly as written.
     ///
-    /// An escape hatch for flags this builder does not model yet. The value is
-    /// emitted as a flag token (no `=` joining) and is not redacted. Prefer a
-    /// typed method so validation and feature preflight can see the flag.
-    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+    /// An escape hatch for flags this builder does not model yet. Prefer a
+    /// typed method so validation and feature preflight can see the flag. Pair
+    /// with [`Command::require_feature`] when the flag is feature-gated.
+    pub fn arg(self, arg: impl Into<OsString>) -> Self {
+        self.raw_flag(arg)
+    }
+
+    /// Append one raw flag token, exactly as written.
+    pub fn raw_flag(mut self, flag: impl Into<OsString>) -> Self {
         self.args.push(Arg {
-            text: arg.into(),
+            text: flag.into(),
             secret: false,
             kind: ArgKind::Flag,
+            name: None,
+        });
+        self
+    }
+
+    /// Append a raw `--flag=value` argument.
+    ///
+    /// Prefer this over two [`Command::raw_flag`] calls: the flag/value link is
+    /// visible to [`Command::has_flag`] and to redaction.
+    pub fn raw_value(self, flag: impl AsRef<OsStr>, value: impl Into<OsString>) -> Self {
+        self.raw_typed_value(flag.as_ref(), value.into(), false)
+    }
+
+    /// Append a raw `--flag=value` argument whose value must never be logged.
+    pub fn raw_secret_value(self, flag: impl AsRef<OsStr>, value: impl Into<OsString>) -> Self {
+        self.raw_typed_value(flag.as_ref(), value.into(), true)
+    }
+
+    fn raw_typed_value(mut self, flag: &OsStr, value: OsString, secret: bool) -> Self {
+        self.args.push(Arg {
+            text: value,
+            secret,
+            kind: ArgKind::Value,
+            name: Some(normalized_flag(flag)),
+        });
+        self
+    }
+
+    /// Append one raw positional argument.
+    pub fn raw_positional(mut self, value: impl Into<OsString>) -> Self {
+        self.args.push(Arg {
+            text: value.into(),
+            secret: false,
+            kind: ArgKind::Positional,
             name: None,
         });
         self
@@ -392,6 +477,86 @@ impl Command {
             name: None,
         });
         self
+    }
+
+    /// Remove every raw or typed argument for `flag`.
+    ///
+    /// Accepts a long flag such as `--model`. Both `--flag=value` arguments and
+    /// paired flag tokens are removed. Unknown flags are ignored.
+    pub fn remove_flag(mut self, flag: &str) -> Self {
+        let mut index = 0;
+        while index < self.args.len() {
+            let matches = match self.args[index].kind {
+                ArgKind::Flag => {
+                    let text = self.args[index].text.to_string_lossy();
+                    text == flag
+                        || text
+                            .strip_prefix(flag)
+                            .is_some_and(|rest| rest.starts_with('='))
+                }
+                ArgKind::Value => self.args[index]
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name == OsStr::new(flag)),
+                ArgKind::Positional => false,
+            };
+            if matches {
+                self.args.remove(index);
+                adjust_index(&mut self.permission_index, index);
+                adjust_index(&mut self.name_index, index);
+                adjust_index(&mut self.session_index, index);
+                adjust_index(&mut self.status_socket_index, index);
+                adjust_index(&mut self.tools_value, index);
+            } else {
+                index += 1;
+            }
+        }
+        match flag {
+            "--tools" => {
+                self.tools.clear();
+                self.tools_value = None;
+            }
+            "--no-tools" => self.no_tools = false,
+            "--wt-force" => self.wt_force = false,
+            "--worktree" | "--parallel" => {
+                self.has_worktree = self.has_flag("--worktree") || self.has_flag("--parallel");
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// A read-only view of every argument in argv order, excluding the mode flag.
+    pub fn args(&self) -> impl Iterator<Item = ArgView<'_>> {
+        self.args.iter().map(|arg| ArgView {
+            text: arg.text.as_os_str(),
+            secret: arg.secret,
+            kind: arg.kind,
+            name: arg.name.as_deref(),
+        })
+    }
+
+    /// Require `feature` in the zerostack binary when `flag` is used.
+    ///
+    /// This extends the built-in feature table so a raw flag added through
+    /// [`Command::raw_flag`] or [`Command::raw_value`] participates in
+    /// [`Command::check`] and spawn preflight.
+    pub fn require_feature(mut self, flag: impl Into<String>, feature: impl Into<String>) -> Self {
+        let flag = flag.into();
+        let feature = feature.into();
+        if !self
+            .required_features
+            .iter()
+            .any(|(known_flag, known_feature)| known_flag == &flag && known_feature == &feature)
+        {
+            self.required_features.push((flag, feature));
+        }
+        self
+    }
+
+    /// Every extra feature requirement registered on this command.
+    pub fn required_features(&self) -> &[(String, String)] {
+        &self.required_features
     }
 
     fn flag(mut self, name: &str) -> Self {
@@ -432,6 +597,18 @@ impl Command {
     /// [`Mode::Loop`] before spawning.
     pub fn mode(mut self, mode: Mode) -> Self {
         self.mode = mode;
+        self.custom_mode = None;
+        self
+    }
+
+    /// Use a raw mode flag this SDK does not model.
+    ///
+    /// The flag is emitted instead of the typed mode flag. This is the escape
+    /// hatch for modes added by newer zerostack releases; the SDK still
+    /// preflights the command unless preflight is relaxed. The flag should
+    /// include the leading `--` (one is added when missing).
+    pub fn custom_mode(mut self, flag: impl AsRef<OsStr>) -> Self {
+        self.custom_mode = Some(normalized_flag(flag.as_ref()));
         self
     }
 
@@ -601,15 +778,28 @@ impl Command {
     ///
     /// Permission modes are single-select: a later call replaces the earlier
     /// flag, so an impossible combination cannot be built.
-    pub fn permission(mut self, mode: PermissionMode) -> Self {
+    pub fn permission(self, mode: PermissionMode) -> Self {
+        self.permission_flag(OsStr::new(mode.flag()))
+    }
+
+    /// Use a raw permission flag this SDK does not model.
+    ///
+    /// Permission flags are single-select: this replaces any earlier typed or
+    /// raw permission flag. The flag should include the leading `--` (one is
+    /// added when missing).
+    pub fn custom_permission(self, flag: impl AsRef<OsStr>) -> Self {
+        self.permission_flag(&normalized_flag(flag.as_ref()))
+    }
+
+    fn permission_flag(mut self, flag: &OsStr) -> Self {
         if let Some(index) = self.permission_index
             && let Some(arg) = self.args.get_mut(index)
         {
-            arg.text = OsString::from(mode.flag());
+            arg.text = flag.to_os_string();
             return self;
         }
         self.args.push(Arg {
-            text: OsString::from(mode.flag()),
+            text: flag.to_os_string(),
             secret: false,
             kind: ArgKind::Flag,
             name: None,
@@ -1177,7 +1367,11 @@ impl Command {
 
     /// Whether this command contains `flag` (exact or `flag=value`).
     pub fn has_flag(&self, flag: &str) -> bool {
-        if self.mode.flag() == Some(flag) {
+        if let Some(custom_mode) = &self.custom_mode {
+            if custom_mode == OsStr::new(flag) {
+                return true;
+            }
+        } else if self.mode.flag() == Some(flag) {
             return true;
         }
         self.args.iter().any(|arg| match arg.kind {
@@ -1290,7 +1484,7 @@ impl Command {
                 "`--wt-force` only applies to `--worktree`/`--parallel`".into(),
             ));
         }
-        if self.mode == Mode::Interactive {
+        if self.custom_mode.is_none() && self.mode == Mode::Interactive {
             return Err(Error::InvalidArgs(
                 "interactive mode needs a terminal; the SDK drives `--print` and `--loop` only"
                     .into(),
@@ -1299,15 +1493,34 @@ impl Command {
         Ok(())
     }
 
-    /// Check the command against `binary`: validity, minimum version, and
-    /// every feature-gated flag.
+    /// Check the command against `binary` with the full preflight.
     ///
-    /// Unlike the per-spawn `--loop` check, this is the full preflight: it
-    /// names the Cargo feature to rebuild with instead of letting clap reject
-    /// the flag with an opaque error.
+    /// This enforces validity, the binary's minimum version, and every
+    /// feature-gated flag. It names the Cargo feature to rebuild with instead
+    /// of letting clap reject the flag with an opaque error.
     pub fn check(&self, binary: &Binary) -> Result<()> {
+        self.preflight(binary, Preflight::Full)
+    }
+
+    /// Check the command against `binary` with an explicit preflight policy.
+    pub fn preflight(&self, binary: &Binary, policy: Preflight) -> Result<()> {
         self.validate()?;
-        self.check_capabilities(binary.capabilities()?)
+        if policy == Preflight::Off {
+            return Ok(());
+        }
+        if policy == Preflight::VersionOnly {
+            let Some(minimum) = binary.min_version() else {
+                return Ok(());
+            };
+            let version = binary.version()?;
+            let capabilities = Capabilities {
+                version: Some(version),
+                ..Capabilities::default()
+            };
+            return self.preflight_capabilities(&capabilities, Some(minimum), policy);
+        }
+        let capabilities = binary.capabilities()?;
+        self.preflight_capabilities(capabilities, binary.min_version(), policy)
     }
 
     /// [`Command::check`] against this command's binary.
@@ -1315,36 +1528,93 @@ impl Command {
     /// A binary retained by [`Command::new`] reuses its cached probe; a bare
     /// [`Command::from_program`] probes the executable each time.
     pub fn check_binary(&self) -> Result<()> {
+        self.check_binary_with(Preflight::Full)
+    }
+
+    /// [`Command::check_binary`] with an explicit preflight policy.
+    pub fn check_binary_with(&self, policy: Preflight) -> Result<()> {
         match &self.binary {
-            Some(binary) => self.check(binary),
-            None => self.check(&Binary::at(self.program())),
+            Some(binary) => self.preflight(binary, policy),
+            None => self.preflight(&Binary::at(self.program()), policy),
         }
     }
 
     /// Async form of [`Command::check`].
     #[cfg(feature = "async")]
     pub async fn check_async(&self, binary: &Binary) -> Result<()> {
+        self.preflight_async(binary, Preflight::Full).await
+    }
+
+    /// Async form of [`Command::preflight`].
+    #[cfg(feature = "async")]
+    pub async fn preflight_async(&self, binary: &Binary, policy: Preflight) -> Result<()> {
         self.validate()?;
+        if policy == Preflight::Off {
+            return Ok(());
+        }
+        if policy == Preflight::VersionOnly {
+            let Some(minimum) = binary.min_version() else {
+                return Ok(());
+            };
+            let version = binary.version_async().await?;
+            let capabilities = Capabilities {
+                version: Some(version),
+                ..Capabilities::default()
+            };
+            return self.preflight_capabilities(&capabilities, Some(minimum), policy);
+        }
         let capabilities = binary.capabilities_async().await?;
-        self.check_capabilities(capabilities)
+        self.preflight_capabilities(capabilities, binary.min_version(), policy)
     }
 
     /// Async form of [`Command::check_binary`].
     #[cfg(feature = "async")]
     pub async fn check_binary_async(&self) -> Result<()> {
+        self.check_binary_with_async(Preflight::Full).await
+    }
+
+    /// Async form of [`Command::check_binary_with`].
+    #[cfg(feature = "async")]
+    pub async fn check_binary_with_async(&self, policy: Preflight) -> Result<()> {
         match &self.binary {
-            Some(binary) => self.check_async(binary).await,
-            None => self.check_async(&Binary::at(self.program())).await,
+            Some(binary) => self.preflight_async(binary, policy).await,
+            None => {
+                self.preflight_async(&Binary::at(self.program()), policy)
+                    .await
+            }
         }
     }
 
-    /// [`Command::check`] against already-probed capabilities.
+    /// [`Command::check`] against already-probed capabilities with the default
+    /// minimum version.
     pub fn check_capabilities(&self, capabilities: &Capabilities) -> Result<()> {
+        self.preflight_capabilities(
+            capabilities,
+            Some(crate::binary::MIN_ZEROSTACK_VERSION),
+            Preflight::Full,
+        )
+    }
+
+    fn preflight_capabilities(
+        &self,
+        capabilities: &Capabilities,
+        min_version: Option<&str>,
+        policy: Preflight,
+    ) -> Result<()> {
         self.validate()?;
-        capabilities.ensure_min_version()?;
-        for (flag, feature) in feature_flags() {
-            if self.has_flag(flag) {
-                capabilities.require(flag, feature)?;
+        if let Some(minimum) = min_version {
+            capabilities.ensure_min_version_at_least(minimum)?;
+        }
+        if policy == Preflight::Full {
+            for (flag, feature) in feature_flags() {
+                if self.has_flag(flag) {
+                    capabilities.require(flag, feature)?;
+                }
+            }
+            for (flag, feature) in &self.required_features {
+                if self.has_flag(flag) {
+                    capabilities.require(flag, feature)?;
+                }
             }
         }
         Ok(())
@@ -1374,15 +1644,11 @@ impl Command {
     /// The validated, fully-quoted-free argv, program first.
     pub fn argv(&self) -> Result<Vec<OsString>> {
         self.validate()?;
-        if self.mode == Mode::Interactive {
-            // unreachable: validate() already rejected it
-            return Err(Error::InvalidArgs(
-                "interactive mode is not supported".into(),
-            ));
-        }
         let mut argv = Vec::with_capacity(self.args.len() + 3);
         argv.push(self.program.as_os_str().to_os_string());
-        if let Some(flag) = self.mode.flag() {
+        if let Some(flag) = &self.custom_mode {
+            argv.push(flag.clone());
+        } else if let Some(flag) = self.mode.flag() {
             argv.push(OsString::from(flag));
         }
         self.extend_argv(&mut argv);
@@ -1392,7 +1658,11 @@ impl Command {
     /// Same as [`Command::argv`] with secret values replaced by `***`.
     pub fn redacted_argv(&self) -> Vec<String> {
         let mut argv = vec![self.program.display().to_string()];
-        argv.extend(mode_flag_strings(self.mode));
+        if let Some(flag) = &self.custom_mode {
+            argv.push(flag.to_string_lossy().into_owned());
+        } else {
+            argv.extend(mode_flag_strings(self.mode));
+        }
         self.extend_redacted_argv(&mut argv);
         argv
     }
@@ -1788,6 +2058,27 @@ mod tests {
         assert_eq!(back.redacted_argv(), c.redacted_argv());
         assert!(back.extra_env().is_empty());
         assert!(!back.clears_env());
+    }
+
+    #[test]
+    fn custom_mode_and_permission_roundtrip_in_serde() {
+        let command = cmd()
+            .print()
+            .custom_mode("acp")
+            .permission(PermissionMode::ReadOnly)
+            .custom_permission("--my-permission")
+            .require_feature("--my-permission", "custom-permissions");
+        assert!(
+            !command.has_flag("--print"),
+            "the typed mode is not emitted"
+        );
+        assert!(command.has_flag("--acp"));
+        let json = serde_json::to_string(&command).unwrap();
+        let back: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.redacted_argv(), command.redacted_argv());
+        assert_eq!(back.custom_mode_value(), Some(OsStr::new("--acp")));
+        assert_eq!(back.required_features(), command.required_features());
+        assert!(back.has_flag("--my-permission"));
     }
 
     #[test]

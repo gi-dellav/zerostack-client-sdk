@@ -119,7 +119,16 @@ impl Conversation {
     /// The conversation owns the `--name`/`--session` flags; a session name in
     /// these options is ignored.
     pub fn with_options(mut self, options: RunOptions) -> Self {
+        if let Some(store) = &options.session_store {
+            self.store = store.clone();
+        }
         self.options = options;
+        self
+    }
+
+    /// Use a custom session store for lookup and resume.
+    pub fn with_session_store(mut self, store: SessionStore) -> Self {
+        self.store = store;
         self
     }
 
@@ -151,6 +160,7 @@ impl Conversation {
         }
 
         let mut options = self.options.clone();
+        options.session_store = Some(self.store.clone());
         // Only the first turn uses `--name`: it is how `Run::print_session`
         // locates the session it just created. A resumed run is matched by id
         // (zerostack ignores `--name` when `--session` is set and keeps the

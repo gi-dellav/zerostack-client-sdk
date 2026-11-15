@@ -11,6 +11,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -444,10 +445,57 @@ pub struct PromptRef {
     pub extra: Map<String, Value>,
 }
 
+/// A custom source of session records.
+///
+/// [`SessionStore`] uses `<data-dir>/sessions/*.json` by default. Implement
+/// this trait to read sessions from a database, a remote store, or an
+/// in-memory test fixture instead.
+pub trait SessionSource: Send + Sync + std::fmt::Debug {
+    /// Load one session by exact id.
+    ///
+    /// Return [`Error::Io`] with [`std::io::ErrorKind::NotFound`] for a session
+    /// that does not exist yet, so [`SessionStore::wait_for_id`] can retry it.
+    fn load(&self, id: &str) -> Result<SessionRecord>;
+    /// Every readable session, newest first.
+    fn list(&self) -> Result<Vec<SessionRecord>>;
+    /// The newest session, if any.
+    fn latest(&self) -> Result<Option<SessionRecord>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at)))
+    }
+}
+
 /// Read-only handle on a zerostack `sessions` directory.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionStore {
     dir: PathBuf,
+    #[serde(skip)]
+    source: Option<Arc<dyn SessionSource>>,
+}
+
+impl std::fmt::Debug for SessionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionStore")
+            .field("dir", &self.dir)
+            .field("custom_source", &self.source.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for SessionStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir
+    }
+}
+
+impl Eq for SessionStore {}
+
+impl std::hash::Hash for SessionStore {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.dir.hash(state);
+    }
 }
 
 impl SessionStore {
@@ -455,6 +503,7 @@ impl SessionStore {
     pub fn discover() -> Self {
         Self {
             dir: data_dir().join("sessions"),
+            source: None,
         }
     }
 
@@ -469,6 +518,7 @@ impl SessionStore {
     pub fn for_command(command: &Command) -> Self {
         Self {
             dir: data_dir_for_command(command).join("sessions"),
+            source: None,
         }
     }
 
@@ -476,17 +526,52 @@ impl SessionStore {
     pub fn at(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: data_dir.into().join("sessions"),
+            source: None,
         }
     }
 
     /// Use a `sessions` directory verbatim.
     pub fn from_sessions_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            source: None,
+        }
+    }
+
+    /// Use `<data_dir>/sessions` with a custom source.
+    pub fn with_source(data_dir: impl Into<PathBuf>, source: Arc<dyn SessionSource>) -> Self {
+        Self {
+            dir: data_dir.into().join("sessions"),
+            source: Some(source),
+        }
+    }
+
+    /// Use a `sessions` directory path with a custom source.
+    ///
+    /// The directory is still used for session-name locks and diagnostics.
+    pub fn from_sessions_dir_with_source(
+        dir: impl Into<PathBuf>,
+        source: Arc<dyn SessionSource>,
+    ) -> Self {
+        Self {
+            dir: dir.into(),
+            source: Some(source),
+        }
     }
 
     /// The directory scanned.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The custom source, when one was configured.
+    pub fn source(&self) -> Option<&Arc<dyn SessionSource>> {
+        self.source.as_ref()
+    }
+
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
+    pub(crate) fn has_custom_source(&self) -> bool {
+        self.source.is_some()
     }
 
     pub(crate) fn session_path(&self, id: &str) -> Result<PathBuf> {
@@ -501,6 +586,9 @@ impl SessionStore {
     /// The id must be a single filename component; separators, `..`, and
     /// absolute paths are rejected.
     pub fn load(&self, id: &str) -> Result<SessionRecord> {
+        if let Some(source) = &self.source {
+            return source.load(id);
+        }
         let path = self.session_path(id)?;
         let json = std::fs::read_to_string(&path)?;
         parse_session(&path, &json)
@@ -521,6 +609,9 @@ impl SessionStore {
     /// Mirrors `zerostack --continue`: the newest file wins, and a corrupt
     /// newest file does not fall back to an older one.
     pub fn latest(&self) -> Result<Option<SessionRecord>> {
+        if let Some(source) = &self.source {
+            return source.latest();
+        }
         let mut files = self.session_files()?;
         files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
         let Some((_, path)) = files.into_iter().next() else {
@@ -531,6 +622,11 @@ impl SessionStore {
 
     /// Sessions ordered newest first by file mtime.
     pub fn list_recent(&self, limit: usize) -> Result<Vec<SessionRecord>> {
+        if let Some(source) = &self.source {
+            let mut sessions = source.list()?;
+            sessions.truncate(limit);
+            return Ok(sessions);
+        }
         let mut files = self.session_files()?;
         files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
         let mut sessions = Vec::new();
@@ -555,6 +651,18 @@ impl SessionStore {
     /// `--session` value is ambiguous.
     pub fn find_by_prefix(&self, prefix: &str) -> Result<Vec<SessionRecord>> {
         let needle = prefix.to_lowercase();
+        if let Some(source) = &self.source {
+            let mut found: Vec<SessionRecord> = source
+                .list()?
+                .into_iter()
+                .filter(|session| {
+                    session.id.starts_with(prefix) || session.name.to_lowercase().contains(&needle)
+                })
+                .collect();
+            found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            found.dedup_by(|a, b| a.id == b.id);
+            return Ok(found);
+        }
         let mut found: Vec<SessionRecord> = self
             .session_files()?
             .into_iter()
@@ -596,6 +704,15 @@ impl SessionStore {
     /// Duplicate names are possible (nothing enforces uniqueness).
     pub fn find_all_by_name(&self, name: &str) -> Result<Vec<SessionRecord>> {
         let needle = name.to_lowercase();
+        if let Some(source) = &self.source {
+            let mut matches: Vec<SessionRecord> = source
+                .list()?
+                .into_iter()
+                .filter(|session| session.name.to_lowercase() == needle)
+                .collect();
+            matches.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            return Ok(matches);
+        }
         let mut matches: Vec<SessionRecord> = self
             .session_files()?
             .into_iter()
@@ -675,6 +792,11 @@ impl SessionStore {
 
     /// Every readable session, newest first.
     pub fn list(&self) -> Result<Vec<SessionRecord>> {
+        if let Some(source) = &self.source {
+            let mut sessions = source.list()?;
+            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            return Ok(sessions);
+        }
         let mut sessions: Vec<SessionRecord> = self
             .session_files()?
             .into_iter()
