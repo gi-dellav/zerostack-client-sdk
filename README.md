@@ -9,14 +9,15 @@ available with the `async` feature.
 
 | Layer | Types | What you get |
 | --- | --- | --- |
-| Discovery | `Binary`, `Capabilities` | `ZS_BIN`/`PATH` lookup, `--help` probing, and `Command::check` preflight so feature-gated flags fail with a rebuild hint instead of an opaque clap error |
-| Command line | `Command`, `Mode`, `PermissionMode` | every CLI flag as a builder method, provider-env API-key auth, redacted renderings, invalid combinations rejected before a process starts |
-| Supervision | `Instance`, `InstanceId`, `SpawnOptions`, `Capture`, `Output`, `OutputEvent` | spawn, live stdout/stderr streaming, process-group `SIGTERM`→`SIGKILL` shutdown, pipe/file capture, `--status-socket` state, exit signal and duration, bounded output drains |
+| Discovery | `Binary`, `Capabilities`, `Preflight` | `ZS_BIN`/`PATH` lookup, injectable capabilities, `--help` probing, and configurable `Command::check` preflight so feature-gated flags fail with a rebuild hint instead of an opaque clap error |
+| Command line | `Command`, `Mode`, `PermissionMode`, `ArgView` | every CLI flag as a builder method, raw-argument escape hatches, custom modes/permissions, provider-env API-key auth, redacted renderings, invalid combinations rejected before a process starts |
+| Supervision | `Instance`, `InstanceId`, `SpawnOptions`, `Capture`, `StdinMode`, `SpawnHook`, `Output`, `OutputEvent` | spawn, live stdout/stderr streaming, piped stdin, tee capture, per-spawn env and hooks, process-group `SIGTERM`→`SIGKILL` shutdown, pipe/file capture, `--status-socket` state, exit signal and duration, bounded output drains |
 | One-shot | `Run`, `RunOptions`, `PrintOutput`, `SessionOutput` | configurable timeouts/capture, response text, exit code, and an optional session record; `Run::shell` needs no provider; `Run::config` reads resolved config |
 | Agents | `Agent`, `AgentCheckpoint`, `AgentCheckpoints`, `Loop` | named agents, per-turn usage deltas, durable JSON checkpoints, resume/history, and save→run→check retry loops with a Rust check closure |
 | Conversations | `Conversation` | multi-turn `-p` runs resumed by session id, with the updated session and cost/token totals each turn |
 | Many | `Fleet`, `FleetOptions`, `InstanceSnapshot` | spawn N instances, merged status events, per-instance output and session lookup, `max_parallel`, `wait_all`, `kill_all`, `remove`/`remove_finished` eviction |
-| Artifacts | `SessionStore`, `SessionRecord`, `ToolRecord` | read-only, forward-compatible parsing of `<data-dir>/sessions/*.json`, including typed tool calls/results and token/cost metadata |
+| Artifacts | `SessionStore`, `SessionSource`, `SessionRecord`, `ToolRecord` | read-only, forward-compatible parsing of `<data-dir>/sessions/*.json`, including typed tool calls/results and token/cost metadata, with pluggable sources |
+| Configuration | `Client` | one place for the binary, base command, run defaults, preflight policy, and custom stores |
 
 Run state (`start` / `stop` / `blocked:permission` / `state:working` / `git-conflict`) follows
 zerostack's documented status-signal protocol; see `docs/STATUS_SIGNALS.md` in the zerostack repo.
@@ -29,17 +30,22 @@ in the command with a rebuild hint. Probes are cached when the command was built
 `Command::new`; `Command::from_program` re-probes on each spawn. `Command::check` performs the same
 preflight manually.
 
+Preflight can be tuned with `Preflight::{Full, VersionOnly, Off}` on `SpawnOptions`,
+`RunOptions`, `FleetOptions`, or `Client`. `Binary::with_min_version` and
+`Binary::without_version_check` override the version gate, and
+`Binary::from_capabilities` injects a cached probe. Turning preflight off is supported but not
+recommended: unsupported flags then fail after spawn instead of before it.
+
 | SDK | zerostack |
 | --- | --- |
 | 0.1.x | >= 1.8.0, tested with 1.8.5 |
 
 ## Platform support
 
-Supported platforms are **Linux**, **macOS**, **FreeBSD**, **OpenBSD**, **NetBSD**, and
-**DragonFly BSD**. Other platforms are rejected at compile time. Unix domain sockets are required
-for status signals and process-group shutdown. `Binary::install` relies on the upstream installer,
-which supports Linux and macOS; BSD users should install `zerostack` themselves and use
-`Binary::discover` or `Binary::at`.
+The crate builds on every platform `std` supports. Status sockets, process-group shutdown, and the
+upstream installer require Unix; on other targets they return `Error::Unsupported` at runtime.
+`Binary::install` relies on the upstream installer, which supports Linux and macOS; BSD and Windows
+users should install `zerostack` themselves and use `Binary::discover` or `Binary::at`.
 
 Unix socket paths are limited to roughly 100 bytes (104 on macOS/BSD, 108 on Linux). The SDK
 checks status-socket paths before binding and returns `Error::InvalidArgs` with a shorter-path
@@ -132,6 +138,99 @@ and runs on a Tokio worker task, so keep it non-blocking. Dropping a running `As
 or `AsyncFleet` is best-effort: it signals the process group, but an async `Drop` cannot wait
 for every descendant to exit.
 
+## Flexible commands and preflight
+
+Raw escape hatches cover flags and modes added by newer zerostack releases:
+
+```rust,no_run
+# use zerostack_client_sdk::{Command, Error};
+# fn main() -> Result<(), Error> {
+let command = Command::from_program("/usr/bin/zerostack")
+    .custom_mode("acp")
+    .custom_permission("--my-permission")
+    .raw_flag("--future-flag")
+    .raw_value("setting", "value")
+    .raw_secret_value("token", "secret")
+    .require_feature("--future-flag", "future");
+# let _ = command;
+# Ok(())
+# }
+```
+
+`raw_value` renders `--setting=value`, so the flag/value link participates in `has_flag` and
+redaction. `remove_flag` removes typed or raw arguments. `custom_mode` bypasses the built-in
+interactive-mode rejection, and `custom_permission` replaces any earlier typed permission flag.
+`require_feature` adds a raw flag to preflight so a missing binary feature produces the usual
+rebuild hint.
+
+Preflight defaults to `Full`. `SpawnOptions::preflight(Preflight::VersionOnly)` checks only the
+minimum version, and `Preflight::Off` skips probing entirely. `Off` is intentionally available but
+not recommended.
+
+## Process I/O
+
+`SpawnOptions` can connect stdin, tee output to files, override the child environment per spawn, and
+run a hook immediately before the process starts:
+
+```rust,no_run
+# use zerostack_client_sdk::{Command, Instance, SpawnHook, SpawnOptions, StdinMode};
+# fn main() -> zerostack_client_sdk::Result<()> {
+# let command = Command::from_program("/usr/bin/zerostack");
+let hook = SpawnHook::new(|command| {
+    command.env("RUST_BACKTRACE", "1");
+});
+let mut instance = Instance::spawn(
+    &command,
+    SpawnOptions::default()
+        .stdin(StdinMode::Piped)
+        .tee_to("/tmp/zerostack-captures")
+        .env("MY_VAR", "value")
+        .spawn_hook(hook),
+)?;
+instance.write_stdin(b"hello\n")?;
+instance.close_stdin();
+# let _ = instance;
+# Ok(())
+# }
+```
+
+`Capture::Tee { dir }` keeps live output events and the in-memory cap while also writing
+`<id>.stdout` and `<id>.stderr` with the same permissions as `Capture::Files`. On Unix the hook can
+install a `pre_exec` closure; changing stdout/stderr in a hook can break capture.
+`Run::execute` runs a fully prepared command without appending a prompt.
+
+## Custom stores and Client
+
+`SessionSource` backs `SessionStore` with a database, remote store, or test fixture.
+`CheckpointStore` does the same for `Agent` checkpoints. Both have filesystem implementations
+already (`SessionStore` and `AgentCheckpoints`), so this is only needed when the default JSON files
+are not the right backend.
+
+```rust,no_run
+# use std::sync::Arc;
+# use zerostack_client_sdk::{Agent, Client, Command, RunOptions, SessionStore};
+# fn example(
+#     source: Arc<dyn zerostack_client_sdk::SessionSource>,
+#     checkpoints: Arc<dyn zerostack_client_sdk::CheckpointStore>,
+# ) -> zerostack_client_sdk::Result<()> {
+let store = SessionStore::with_source("/var/lib/my-app", source);
+let agent = Agent::new(&Command::from_program("/usr/bin/zerostack"))
+    .with_name("reviewer")
+    .with_session_store(store.clone())
+    .with_checkpoint_store(checkpoints);
+
+let client = Client::new(zerostack_client_sdk::Binary::at("/usr/bin/zerostack"))
+    .with_data_dir("/var/lib/my-app")
+    .with_session_store(store)
+    .with_run_options(RunOptions::default());
+# let _ = (agent, client);
+# Ok(())
+# }
+```
+
+`Client` also provides `run`, `run_session`, `execute`, `agent`, `conversation`, and `fleet`
+helpers, plus async variants (`run_async`, `async_agent`, and so on) with the `async` feature.
+
 ## Agents, checkpoints and loops
 
 `Agent` adds identity and durable state on top of a `Command`. Every attempt is
@@ -201,6 +300,32 @@ command, name, run options and checkpoint settings, but not the child
 environment (the same redaction `Command` already applies), and secret argument
 values are redacted too. Re-supply credentials after deserializing. `Copy` is
 not possible because the command and name own data.
+
+Loops can adapt between attempts. `Loop::try_new` accepts a fallible check,
+`with_prompt_fn` derives the next prompt from the previous attempt,
+`on_attempt_start`/`on_attempt_end` install hooks, and `with_backoff` replaces the fixed retry
+delay. `AsyncLoop::new_async` accepts an async check and the same prompt/hook/backoff methods.
+
+```rust,no_run
+# fn main() -> zerostack_client_sdk::Result<()> {
+# let command = zerostack_client_sdk::Command::from_program("/usr/bin/zerostack");
+let outcome = zerostack_client_sdk::Loop::try_new(
+    zerostack_client_sdk::Agent::new(&command),
+    |attempt| Ok(attempt.exit_code() == Some(0)),
+)
+.with_prompt_fn(|attempt| {
+    attempt
+        .output
+        .as_ref()
+        .map(|output| format!("previous attempt said: {}", output.text))
+})
+.on_attempt_start(|attempt| eprintln!("attempt {attempt}"))
+.with_backoff(|attempt| std::time::Duration::from_millis(100 * u64::from(attempt)))
+.run("make the check pass")?;
+# let _ = outcome;
+# Ok(())
+# }
+```
 
 For "no validation" loops, `Loop::without_check(agent)` and
 `Loop::with_command_without_check(&command)` are shorthands: an attempt passes
@@ -288,6 +413,14 @@ uses zerostack's documented provider environment variables, while
   Use `Fleet::kill_all` if you need a hard guarantee, then `Fleet::remove_finished` to release
   captured buffers in a long-lived fleet.
 * Command values are rendered as `--flag=value`, so values starting with `-` are passed verbatim.
+* `Preflight::Off` and `Binary::without_version_check` give up the before-spawn compatibility
+  guarantee; use them only for forks, wrappers, or known binaries.
+* A `SpawnHook` runs after the SDK has configured argv, environment, and stdio. Changing
+  stdout/stderr or stdin there can break capture and stdin piping.
+* `Capture::Tee` writes full streams to disk but still applies `max_output_bytes` to the in-memory
+  copy, exactly like `Capture::Piped`.
+* Custom `SessionSource` and `CheckpointStore` values are not serialized with `RunOptions` or
+  `Agent`; re-supply them after deserializing.
 * Skipped/corrupt session files and other non-fatal warnings are emitted through the `log`
   crate; install a logger to see them.
 
