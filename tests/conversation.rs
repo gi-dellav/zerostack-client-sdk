@@ -26,7 +26,7 @@ echo "session=${session:-none} name=$name prompt=$prompt""#;
 
 fn command(dir: &std::path::Path) -> Command {
     let binary = support::stub_with_version(dir, "zerostack-conversation", CONVERSATION_STUB);
-    Command::new(&binary)
+    Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
 }
@@ -134,7 +134,7 @@ fn resuming_an_unnamed_session_correlates_by_id() {
         r#"{"id":"unnamed-1","name":"","messages":[{"role":"user","content":"old"}]}"#,
     );
     let binary = support::stub_with_version(dir.path(), "zerostack-resume-unnamed", RESUME_STUB);
-    let cmd = Command::new(&binary)
+    let cmd = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(&data);
 

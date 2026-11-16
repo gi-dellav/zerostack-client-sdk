@@ -36,7 +36,7 @@ fn arguments_environment_and_cwd_reach_the_child() {
     let home = dir.path().join("home");
 
     let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
-    let cmd = Command::new(&binary)
+    let cmd = Command::from_binary(&binary)
         .print()
         .message("hello world")
         .tools(["read", "write"])
@@ -71,7 +71,7 @@ fn arguments_environment_and_cwd_reach_the_child() {
 fn interactive_mode_never_spawns() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-exit", "exit 0");
-    let cmd = Command::new(&binary);
+    let cmd = Command::from_binary(&binary);
     assert_eq!(cmd.mode_flag(), Mode::Interactive);
     let err = Instance::spawn(&cmd, SpawnOptions::default()).unwrap_err();
     assert!(matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)));
@@ -81,7 +81,7 @@ fn interactive_mode_never_spawns() {
 fn a_secret_api_key_is_never_logged() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
-    let cmd = Command::new(&binary)
+    let cmd = Command::from_binary(&binary)
         .print()
         .api_key("sk-or-v1-SECRET")
         .model("m");
@@ -96,7 +96,7 @@ fn a_secret_api_key_is_never_logged() {
 fn integration_flags_reach_the_child() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
-    let cmd = Command::new(&binary)
+    let cmd = Command::from_binary(&binary)
         .print()
         .custom_mcp("fetch", "npx -y server")
         .custom_mcp_http("docs", "https://example.com/mcp")
@@ -130,7 +130,7 @@ fn integration_flags_reach_the_child() {
 fn permission_modes_are_single_select() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
-    let cmd = Command::new(&binary)
+    let cmd = Command::from_binary(&binary)
         .print()
         .permission(PermissionMode::ReadOnly)
         .permission(PermissionMode::AcceptAll);
@@ -144,7 +144,7 @@ fn permission_modes_are_single_select() {
 fn api_keys_can_stay_out_of_argv() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
-    let cmd = Command::new(&binary)
+    let cmd = Command::from_binary(&binary)
         .print()
         .api_key_for_provider("openrouter", "sk-or-v1-SECRET");
 
@@ -172,7 +172,9 @@ fn preflight_names_missing_features() {
         "exit 0",
     );
 
-    let cmd = Command::new(&full).print().custom_mcp("fetch", "server");
+    let cmd = Command::from_binary(&full)
+        .print()
+        .custom_mcp("fetch", "server");
     cmd.check(&full).unwrap();
 
     let err = cmd.check(&missing).unwrap_err();
@@ -186,7 +188,7 @@ fn old_zerostack_versions_are_rejected() {
     let help = support::help_text(&["--print"]);
     let binary =
         support::stub_with_help_version(dir.path(), "zerostack-old", &help, "exit 0", "1.7.9");
-    let cmd = Command::new(&binary).print();
+    let cmd = Command::from_binary(&binary).print();
 
     let err = cmd.check(&binary).unwrap_err();
     assert!(matches!(err, Error::Unsupported { .. }), "{err}");
@@ -198,10 +200,10 @@ fn warnings_flag_no_op_combinations() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-echo", ECHO_STUB);
 
-    let cmd = Command::new(&binary).print().sandbox_network(true);
+    let cmd = Command::from_binary(&binary).print().sandbox_network(true);
     assert_eq!(cmd.warnings().len(), 1);
 
-    let cmd = Command::new(&binary)
+    let cmd = Command::from_binary(&binary)
         .print()
         .sandbox(true)
         .sandbox_network(true);

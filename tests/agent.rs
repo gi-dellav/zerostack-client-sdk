@@ -39,7 +39,7 @@ fi"#;
 
 fn command(dir: &Path, name: &str, fail_until: Option<u32>) -> Command {
     let binary = support::stub_with_version(dir, name, AGENT_STUB);
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"));
     match fail_until {

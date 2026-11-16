@@ -608,7 +608,7 @@ impl Instance {
 
         // Preflight: validity, minimum version, and feature-gated flags
         // (including the status socket added above). A `Binary` retained by
-        // `Command::new` reuses its probe cache.
+        // `Command::from_binary` reuses its probe cache.
         command.check_binary_with(opts.preflight)?;
 
         let mut std_command = command.std_command()?;

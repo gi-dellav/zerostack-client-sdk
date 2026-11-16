@@ -11,7 +11,7 @@ use zerostack_client_sdk::{Binary, Command, Error, PermissionMode, Run, RunOptio
 
 fn stub_command(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);
-    Command::new(&binary).permission(PermissionMode::ReadOnly)
+    Command::from_binary(&binary).permission(PermissionMode::ReadOnly)
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn prompts_starting_with_a_dash_are_passed_verbatim() {
         "zerostack-args",
         r#"for arg in "$@"; do echo "arg=$arg"; done"#,
     );
-    let command = Command::new(&binary).permission(PermissionMode::ReadOnly);
+    let command = Command::from_binary(&binary).permission(PermissionMode::ReadOnly);
 
     let out = Run::print(&command, "--not-a-flag").unwrap();
     let lines: Vec<_> = out.stdout.lines().collect();
@@ -94,7 +94,7 @@ fn shell_runs_without_a_provider() {
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
 
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .data_dir(dir.path().join("data"))
         .config_dir(dir.path().join("config"))
         .home(dir.path().join("home"))
@@ -121,7 +121,7 @@ fn real_run_leaves_a_session_file_findable_by_name() {
     std::fs::create_dir_all(&work).unwrap();
     let data = dir.path().join("data");
 
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .data_dir(&data)
         .config_dir(dir.path().join("config"))
         .home(dir.path().join("home"))
@@ -173,7 +173,7 @@ fn real_binary_accepts_the_status_socket_flag() {
     let socket = dir.path().join("sock/run.sock");
     let listener = StatusListener::bind(&socket).unwrap();
 
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .data_dir(dir.path().join("data"))
         .config_dir(dir.path().join("config"))
         .home(dir.path().join("home"))
@@ -207,7 +207,7 @@ echo "session=${session:-none} name=$name""#;
 
 fn session_command(dir: &std::path::Path) -> Command {
     let binary = support::stub_with_version(dir, "zerostack-session", SESSION_STUB);
-    Command::new(&binary)
+    Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
 }
@@ -278,7 +278,7 @@ fn print_session_does_not_return_an_old_session_with_the_same_name() {
         "zerostack-no-session",
         "echo no session written",
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"));
     let options = RunOptions::default()
@@ -343,7 +343,7 @@ fn run_options_stream_live_output() {
 fn config_runs_the_resolved_configuration_mode() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "zerostack-config", "echo config-text");
-    let command = Command::new(&binary).permission(PermissionMode::ReadOnly);
+    let command = Command::from_binary(&binary).permission(PermissionMode::ReadOnly);
 
     let out = Run::config(&command).unwrap();
     assert_eq!(out.text, "config-text");
@@ -357,7 +357,7 @@ fn real_binary_accepts_a_dash_leading_prompt() {
         return;
     };
     let dir = support::temp_dir();
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .data_dir(dir.path().join("data"))
         .config_dir(dir.path().join("config"))
         .home(dir.path().join("home"))
@@ -411,7 +411,7 @@ fn print_session_resumes_by_session_id() {
         r#"{"id": "old-session", "name": "kept", "messages": []}"#,
     );
     let binary = support::stub_with_version(dir.path(), "zerostack-resume", RESUME_STUB);
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"))
         .session("old-session");
@@ -435,7 +435,7 @@ fn print_session_follows_a_relative_data_dir_into_the_child_cwd() {
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let binary = support::stub_with_version(dir.path(), "zerostack-relative-data", SESSION_STUB);
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .cwd(&work)
         .data_dir("data");
@@ -481,7 +481,7 @@ fn print_session_continues_the_most_recent_session() {
         r#"{"id": "recent-session", "name": "", "messages": []}"#,
     );
     let binary = support::stub_with_version(dir.path(), "zerostack-continue", CONTINUE_STUB);
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(&data)
         .continue_last();
@@ -504,7 +504,7 @@ fn concurrent_auto_named_runs_find_their_own_sessions() {
         "zerostack-auto-concurrent",
         support::CONCURRENT_SESSION_STUB,
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"));
     let barrier = Barrier::new(2);
@@ -537,7 +537,7 @@ fn concurrent_same_name_sessions_are_serialized() {
         "zerostack-concurrent",
         support::CONCURRENT_SESSION_STUB,
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"));
     let options = RunOptions::default().session_name("shared");

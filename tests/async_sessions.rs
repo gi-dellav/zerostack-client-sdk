@@ -99,7 +99,7 @@ async fn binary_capabilities_can_be_probed_asynchronously() {
     assert!(caps.has("--print"));
     assert_eq!(binary.version_async().await.unwrap(), "1.8.0+stub");
 
-    let command = Command::new(&binary).print().message("go");
+    let command = Command::from_binary(&binary).print().message("go");
     command.check_binary_async().await.unwrap();
 }
 

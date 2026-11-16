@@ -14,7 +14,7 @@ use zerostack_client_sdk::{Command, Error};
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);
-    Command::new(&binary).print().message("go")
+    Command::from_binary(&binary).print().message("go")
 }
 
 fn alive(pid: u32) -> bool {
@@ -234,7 +234,7 @@ fn session_name_reports_a_name_configured_on_the_command() {
     assert_eq!(instance.session_name(), Some("from-command"));
 
     let binary = support::stub_with_version(dir.path(), "zerostack-second", "exec sleep 5");
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .print()
         .message("go")
         .name("from-command");
@@ -264,7 +264,10 @@ fn relative_status_socket_paths_are_passed_absolutely() {
     );
 
     // The path comes from SpawnOptions.
-    let command = Command::new(&binary).print().message("go").cwd(&work);
+    let command = Command::from_binary(&binary)
+        .print()
+        .message("go")
+        .cwd(&work);
     let mut instance =
         Instance::spawn(&command, SpawnOptions::default().status_socket(&relative)).unwrap();
     let (_, output) = instance.wait_output(Some(Duration::from_secs(10))).unwrap();
@@ -277,7 +280,7 @@ fn relative_status_socket_paths_are_passed_absolutely() {
     );
 
     // ... or was already configured on the command.
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .print()
         .message("go")
         .cwd(&work)
@@ -437,7 +440,7 @@ fn old_zerostack_is_rejected_before_spawning() {
     let help = support::help_text(&["--print"]);
     let binary =
         support::stub_with_help_version(dir.path(), "zerostack-old", &help, &body, "1.7.9");
-    let command = Command::new(&binary).print().message("go");
+    let command = Command::from_binary(&binary).print().message("go");
 
     let err = Instance::spawn(&command, SpawnOptions::default()).unwrap_err();
     assert!(matches!(err, Error::Unsupported { .. }), "{err}");
@@ -459,7 +462,7 @@ fn status_socket_feature_is_preflighted() {
         "exit 0",
         support::STUB_VERSION,
     );
-    let command = Command::new(&binary).print().message("go");
+    let command = Command::from_binary(&binary).print().message("go");
     let socket = dir.path().join("status.sock");
 
     let err =

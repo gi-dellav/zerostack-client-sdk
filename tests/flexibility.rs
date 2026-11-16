@@ -1,5 +1,5 @@
 //! Extension points: raw command arguments, preflight control, process I/O,
-//! custom stores, client configuration, and adaptive loops.
+//! custom stores, command helpers, and adaptive loops.
 
 #![cfg(unix)]
 
@@ -15,12 +15,12 @@ use zerostack_client_sdk::instance::{Capture, Instance, SpawnHook, SpawnOptions,
 use zerostack_client_sdk::r#loop::{Loop, LoopFailure, LoopOptions};
 use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
 use zerostack_client_sdk::{
-    Agent, Binary, Client, Command, Fleet, PermissionMode, Preflight, Run, RunOptions,
+    Agent, Binary, Command, Fleet, PermissionMode, Preflight, Run, RunOptions,
 };
 
 fn cmd(binary: &Binary, body: &str, dir: &std::path::Path, name: &str) -> Command {
     let _ = body;
-    Command::new(binary)
+    Command::from_binary(binary)
         .print()
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
@@ -97,7 +97,7 @@ fn custom_feature_requirements_participate_in_preflight() {
 fn preflight_can_be_disabled_but_is_not_the_default() {
     let dir = support::temp_dir();
     let binary = support::stub(dir.path(), "no-probe", "echo ran");
-    let command = Command::new(&binary).print().message("go");
+    let command = Command::from_binary(&binary).print().message("go");
 
     let error = Instance::spawn(&command, SpawnOptions::default()).unwrap_err();
     assert!(error.to_string().contains("version"), "{error}");
@@ -118,7 +118,7 @@ fn version_check_can_be_relaxed_per_binary() {
         "case \"$1\" in --help) echo 'Options: --print' ;; *) echo ran ;; esac",
     );
     let binary = Binary::at(binary.path()).without_version_check();
-    let command = Command::new(&binary).print().message("go");
+    let command = Command::from_binary(&binary).print().message("go");
     let mut instance = Instance::spawn(&command, SpawnOptions::default()).unwrap();
     let (status, _) = instance.wait_output(Some(Duration::from_secs(5))).unwrap();
     assert!(status.success);
@@ -342,7 +342,7 @@ fn agent_run_in_fleet_uses_the_agents_custom_session_store() {
             records: vec![record],
         }),
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .print()
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"))
@@ -360,7 +360,7 @@ fn agent_run_in_fleet_uses_the_agents_custom_session_store() {
 }
 
 #[test]
-fn client_carries_defaults_and_a_custom_store() {
+fn command_helpers_share_options_and_a_custom_store() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "client", "echo client");
     let store = SessionStore::with_source(
@@ -369,13 +369,24 @@ fn client_carries_defaults_and_a_custom_store() {
             records: Vec::new(),
         }),
     );
-    let client = Client::new(binary)
-        .with_data_dir(dir.path().join("data"))
-        .with_command(|command| command.permission(PermissionMode::ReadOnly))
-        .with_session_store(store.clone());
-    assert_eq!(client.sessions(), store);
-    assert_eq!(client.run_options().spawn.preflight, Preflight::Full);
-    let output = client.run("go").unwrap();
+    let command = Command::from_binary(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"));
+    let options = RunOptions::default()
+        .preflight(Preflight::Full)
+        .session_store(store.clone());
+
+    assert_eq!(command.session_store(), SessionStore::for_command(&command));
+    assert_eq!(
+        command
+            .agent("reviewer")
+            .with_options(options.clone())
+            .sessions(),
+        store
+    );
+    assert_eq!(options.spawn.preflight, Preflight::Full);
+
+    let output = command.run_with_options("go", &options).unwrap();
     assert_eq!(output.text, "client");
 }
 

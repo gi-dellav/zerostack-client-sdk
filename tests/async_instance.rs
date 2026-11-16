@@ -14,7 +14,7 @@ use zerostack_client_sdk::{Command, Error};
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);
-    Command::new(&binary).print().message("go")
+    Command::from_binary(&binary).print().message("go")
 }
 
 fn alive(pid: u32) -> bool {

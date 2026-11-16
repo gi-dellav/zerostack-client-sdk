@@ -17,7 +17,6 @@ available with the `async` feature.
 | Conversations | `Conversation` | multi-turn `-p` runs resumed by session id, with the updated session and cost/token totals each turn |
 | Many | `Fleet`, `FleetOptions`, `InstanceSnapshot` | spawn N instances, merged status events, per-instance output and session lookup, `max_parallel`, `wait_all`, `kill_all`, `remove`/`remove_finished` eviction |
 | Artifacts | `SessionStore`, `SessionSource`, `SessionRecord`, `ToolRecord` | read-only, forward-compatible parsing of `<data-dir>/sessions/*.json`, including typed tool calls/results and token/cost metadata, with pluggable sources |
-| Configuration | `Client` | one place for the binary, base command, run defaults, preflight policy, and custom stores |
 
 Run state (`start` / `stop` / `blocked:permission` / `state:working` / `git-conflict`) follows
 zerostack's documented status-signal protocol; see `docs/STATUS_SIGNALS.md` in the zerostack repo.
@@ -26,12 +25,16 @@ zerostack's documented status-signal protocol; see `docs/STATUS_SIGNALS.md` in t
 
 This SDK requires **zerostack >= 1.8.0** (`MIN_ZEROSTACK_VERSION`); it is tested against 1.8.5.
 `Instance::spawn` probes the binary, rejects older versions, and preflights every feature-gated flag
-in the command with a rebuild hint. Probes are cached when the command was built with
-`Command::new`; `Command::from_program` re-probes on each spawn. `Command::check` performs the same
-preflight manually.
+in the command with a rebuild hint. Probes are cached when the command retains a `Binary`
+(`Command::new`, `Command::discover`, or `Command::from_binary`); `Command::from_program`
+re-probes on each spawn. `Command::check` performs the same preflight manually.
+
+`Command::new()` calls `Binary::discover_or_install()`: if no installed binary is found, it runs the
+upstream install script. Use `Command::discover()` or `Command::from_binary()` when installation
+must not happen implicitly.
 
 Preflight can be tuned with `Preflight::{Full, VersionOnly, Off}` on `SpawnOptions`,
-`RunOptions`, `FleetOptions`, or `Client`. `Binary::with_min_version` and
+`RunOptions`, or `FleetOptions`. `Binary::with_min_version` and
 `Binary::without_version_check` override the version gate, and
 `Binary::from_capabilities` injects a cached probe. Turning preflight off is supported but not
 recommended: unsupported flags then fail after spawn instead of before it.
@@ -76,18 +79,17 @@ Linux and macOS.
 ## Example
 
 ```rust,no_run
-use zerostack_client_sdk::{Binary, Command, PermissionMode, Run, SessionStore};
+use zerostack_client_sdk::{Command, PermissionMode};
 
 # fn main() -> zerostack_client_sdk::Result<()> {
-let binary = Binary::discover()?;
-let cmd = Command::new(&binary)
+let cmd = Command::new()?
     .permission(PermissionMode::ReadOnly)
     .name("sdk-run");
 
-let out = Run::print(&cmd, "summarise this repository")?;
+let out = cmd.run("summarise this repository")?;
 println!("{}", out.text);
 
-let sessions = SessionStore::discover();
+let sessions = cmd.session_store();
 let session = sessions.find_by_name("sdk-run")?;
 println!("{session:?}");
 # Ok(())
@@ -103,15 +105,14 @@ zerostack-client-sdk = { version = "0.1", features = ["async"] }
 ```
 
 ```rust,no_run
-use zerostack_client_sdk::{AsyncFleet, AsyncRun, Binary, Command, PermissionMode};
+use zerostack_client_sdk::{AsyncFleet, Command, PermissionMode};
 
 # async fn example() -> zerostack_client_sdk::Result<()> {
-let binary = Binary::discover()?;
-let cmd = Command::new(&binary)
+let cmd = Command::discover()?
     .permission(PermissionMode::ReadOnly)
     .name("sdk-async");
 
-let out = AsyncRun::print(&cmd, "summarise this repository").await?;
+let out = cmd.run_async("summarise this repository").await?;
 println!("{}", out.text);
 
 let mut fleet = AsyncFleet::new(Default::default());
@@ -199,37 +200,42 @@ instance.close_stdin();
 install a `pre_exec` closure; changing stdout/stderr in a hook can break capture.
 `Run::execute` runs a fully prepared command without appending a prompt.
 
-## Custom stores and Client
+## Custom stores and reusable options
 
 `SessionSource` backs `SessionStore` with a database, remote store, or test fixture.
 `CheckpointStore` does the same for `Agent` checkpoints. Both have filesystem implementations
 already (`SessionStore` and `AgentCheckpoints`), so this is only needed when the default JSON files
 are not the right backend.
 
+`Command` is the reusable base command, and `RunOptions` carries reusable run defaults, including a
+custom session store. Both are cheap to clone, so an application that wants a single configuration
+object can hold them together:
+
 ```rust,no_run
 # use std::sync::Arc;
-# use zerostack_client_sdk::{Agent, Client, Command, RunOptions, SessionStore};
+# use zerostack_client_sdk::{Agent, Command, RunOptions, SessionStore};
 # fn example(
 #     source: Arc<dyn zerostack_client_sdk::SessionSource>,
 #     checkpoints: Arc<dyn zerostack_client_sdk::CheckpointStore>,
 # ) -> zerostack_client_sdk::Result<()> {
 let store = SessionStore::with_source("/var/lib/my-app", source);
-let agent = Agent::new(&Command::from_program("/usr/bin/zerostack"))
-    .with_name("reviewer")
-    .with_session_store(store.clone())
-    .with_checkpoint_store(checkpoints);
+let command = Command::from_binary(&zerostack_client_sdk::Binary::at("/usr/bin/zerostack"))
+    .data_dir("/var/lib/my-app");
+let options = RunOptions::default().session_store(store.clone());
 
-let client = Client::new(zerostack_client_sdk::Binary::at("/usr/bin/zerostack"))
-    .with_data_dir("/var/lib/my-app")
-    .with_session_store(store)
-    .with_run_options(RunOptions::default());
-# let _ = (agent, client);
+let output = command.run_with_options("summarise the diff", &options)?;
+let agent = Agent::new(&command)
+    .with_name("reviewer")
+    .with_options(options)
+    .with_checkpoint_store(checkpoints);
+# let _ = (output, agent, store);
 # Ok(())
 # }
 ```
 
-`Client` also provides `run`, `run_session`, `execute`, `agent`, `conversation`, and `fleet`
-helpers, plus async variants (`run_async`, `async_agent`, and so on) with the `async` feature.
+For a single configured object, define an application-level struct holding `Command` and
+`RunOptions` and add the few methods your application needs. The SDK intentionally keeps those
+pieces separate so `Run`, `Agent`, `Conversation`, and `Fleet` remain independently usable.
 
 ## Agents, checkpoints and loops
 
@@ -243,8 +249,7 @@ with `--no-session` is rejected unless you call `without_checkpoints()`.
 # fn main() -> zerostack_client_sdk::Result<()> {
 use zerostack_client_sdk::{Agent, Loop, LoopOptions, PermissionMode};
 
-# let binary = zerostack_client_sdk::Binary::discover()?;
-let command = zerostack_client_sdk::Command::new(&binary)
+let command = zerostack_client_sdk::Command::new()?
     .permission(PermissionMode::AcceptAll)
     .data_dir("/tmp/zs-data");
 

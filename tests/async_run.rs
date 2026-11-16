@@ -15,7 +15,7 @@ use zerostack_client_sdk::{
 
 fn stub_command(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);
-    Command::new(&binary).permission(PermissionMode::ReadOnly)
+    Command::from_binary(&binary).permission(PermissionMode::ReadOnly)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -84,7 +84,7 @@ echo "session=${session:-none} name=$name""#;
 
 fn session_command(dir: &std::path::Path) -> Command {
     let binary = support::stub_with_version(dir, "zerostack-session", SESSION_STUB);
-    Command::new(&binary)
+    Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
 }
@@ -217,7 +217,7 @@ async fn concurrent_auto_named_runs_find_their_own_sessions() {
         "zerostack-auto-concurrent",
         support::CONCURRENT_SESSION_STUB,
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"));
 
@@ -244,7 +244,7 @@ async fn concurrent_same_name_sessions_are_serialized() {
         "zerostack-concurrent",
         support::CONCURRENT_SESSION_STUB,
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"));
     let options = RunOptions::default().session_name("shared");

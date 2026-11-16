@@ -16,7 +16,7 @@ fn cmd(dir: &std::path::Path, body: &str) -> Command {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let binary = support::stub_with_version(dir, &format!("zerostack-{n}"), body);
     // `--status-socket` arrives from the fleet; the stub ignores it.
-    Command::new(&binary).print().message("go")
+    Command::from_binary(&binary).print().message("go")
 }
 
 #[test]
@@ -167,7 +167,10 @@ fn fleet_exposes_sessions_and_output_for_its_instances() {
     let dir = support::temp_dir();
     let data = dir.path().join("data");
     let binary = support::stub_with_version(dir.path(), "zerostack-session", SESSION_STUB);
-    let command = Command::new(&binary).print().message("go").data_dir(&data);
+    let command = Command::from_binary(&binary)
+        .print()
+        .message("go")
+        .data_dir(&data);
 
     let mut fleet = Fleet::new(support::fleet_options(|opts| opts.status_dir = None));
     let id = fleet.spawn(&command).unwrap();
@@ -244,7 +247,7 @@ if [ "$n" -ne 1 ]; then
 fi
 echo ok"#,
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .print()
         .message("go")
         .status_socket(dir.path().join("old.sock"));

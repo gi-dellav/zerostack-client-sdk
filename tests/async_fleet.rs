@@ -14,7 +14,7 @@ fn cmd(dir: &std::path::Path, body: &str) -> Command {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let binary = support::stub_with_version(dir, &format!("zerostack-{n}"), body);
-    Command::new(&binary).print().message("go")
+    Command::from_binary(&binary).print().message("go")
 }
 
 fn alive(pid: u32) -> bool {
@@ -158,7 +158,10 @@ async fn fleet_exposes_sessions_and_output_for_its_instances() {
     let dir = support::temp_dir();
     let data = dir.path().join("data");
     let binary = support::stub_with_version(dir.path(), "zerostack-session", SESSION_STUB);
-    let command = Command::new(&binary).print().message("go").data_dir(&data);
+    let command = Command::from_binary(&binary)
+        .print()
+        .message("go")
+        .data_dir(&data);
 
     let mut fleet = AsyncFleet::new(support::fleet_options(|opts| opts.status_dir = None));
     let id = fleet.spawn(&command).await.unwrap();

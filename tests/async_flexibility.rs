@@ -11,11 +11,11 @@ use zerostack_client_sdk::asynchronous::{AsyncInstance, AsyncSessionStore};
 use zerostack_client_sdk::instance::{SpawnOptions, StdinMode};
 use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
 use zerostack_client_sdk::{
-    AsyncAgent, AsyncFleet, AsyncLoop, Client, Command, PermissionMode, RunOptions,
+    AsyncAgent, AsyncFleet, AsyncLoop, Command, PermissionMode, RunOptions,
 };
 
 fn cmd(binary: &zerostack_client_sdk::Binary, dir: &std::path::Path, name: &str) -> Command {
-    Command::new(binary)
+    Command::from_binary(binary)
         .print()
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
@@ -127,7 +127,7 @@ async fn async_agent_uses_its_custom_session_store_for_correlation() {
         dir.path().join("data"),
         Arc::new(MemorySessions(vec![record])),
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .print()
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"))
@@ -155,7 +155,7 @@ async fn async_agent_run_in_fleet_uses_the_agents_custom_session_store() {
         dir.path().join("unused"),
         Arc::new(MemorySessions(vec![record])),
     );
-    let command = Command::new(&binary)
+    let command = Command::from_binary(&binary)
         .print()
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"))
@@ -173,12 +173,13 @@ async fn async_agent_run_in_fleet_uses_the_agents_custom_session_store() {
 }
 
 #[tokio::test]
-async fn client_exposes_async_workflows() {
+async fn command_helpers_expose_async_workflows() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "async-client", "echo client");
-    let client = Client::new(binary)
-        .with_data_dir(dir.path().join("data"))
-        .with_command(|command| command.permission(PermissionMode::ReadOnly));
-    let output = client.run_async("go").await.unwrap();
+    let command = Command::from_binary(&binary)
+        .permission(PermissionMode::ReadOnly)
+        .data_dir(dir.path().join("data"));
+    assert_eq!(command.async_agent("reviewer").name(), "reviewer");
+    let output = command.run_async("go").await.unwrap();
     assert_eq!(output.text, "client");
 }

@@ -19,12 +19,11 @@
 //! sets `--pure-stdout`: with `-p` alone, stdout carries just the response.
 //!
 //! ```no_run
-//! use zerostack_client_sdk::{Binary, Command, PermissionMode, Run};
+//! use zerostack_client_sdk::{Command, PermissionMode};
 //!
 //! # fn main() -> zerostack_client_sdk::Result<()> {
-//! let binary = Binary::discover()?;
-//! let cmd = Command::new(&binary).permission(PermissionMode::ReadOnly);
-//! let out = Run::print(&cmd, "list the files in this repo")?;
+//! let cmd = Command::new()?.permission(PermissionMode::ReadOnly);
+//! let out = cmd.run("list the files in this repo")?;
 //! println!("{}", out.text);
 //! # Ok(())
 //! # }
@@ -39,6 +38,11 @@
 //! Enable the optional `async` feature for a native-Tokio API: `AsyncInstance`,
 //! `AsyncStatusListener`, `AsyncRun`, `AsyncFleet`, `AsyncConversation`,
 //! `AsyncSessionStore`, `AsyncAgent`, and `AsyncLoop`.
+//!
+//! [`Command::new`] resolves an installed binary with [`Binary::discover`] and
+//! falls back to [`Binary::install`] when none is found, so it can download and
+//! run the upstream installer. Use [`Command::discover`] or
+//! [`Command::from_binary`] when installation must not happen implicitly.
 //!
 //! [`Binary::install`] runs zerostack's upstream install script (Linux and
 //! macOS) and returns a [`Binary`] pointing at the installed executable.
@@ -56,7 +60,9 @@
 //!   environment variables, and run a [`SpawnHook`] immediately before spawn.
 //! * [`SessionSource`] and [`CheckpointStore`] make session and checkpoint
 //!   persistence pluggable.
-//! * [`Client`] bundles a binary, base command, defaults, and stores.
+//! * [`Command`] is also the configured entry point: [`Command::run`],
+//!   [`Command::agent`], and [`Command::conversation`] use the base command,
+//!   while [`RunOptions`] carries reusable defaults and custom stores.
 //! * [`Loop`] supports fallible checks, adaptive prompts, attempt hooks, and
 //!   backoff. The async API mirrors these through [`AsyncLoop`].
 //!
@@ -77,7 +83,6 @@ mod socket;
 
 pub mod agent;
 pub mod binary;
-pub mod client;
 pub mod command;
 pub mod conversation;
 pub mod fleet;
@@ -93,7 +98,6 @@ pub use agent::{
     Usage,
 };
 pub use binary::{Binary, Capabilities, Preflight};
-pub use client::Client;
 pub use command::{ArgKind, ArgView, Command, Mode, PermissionMode};
 pub use conversation::Conversation;
 pub use error::{Error, Result};

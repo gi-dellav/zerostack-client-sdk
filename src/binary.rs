@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, OnceLock};
 
-use crate::{Error, Result};
+use crate::{Command, Error, Result};
 
 /// Environment variable that overrides executable discovery.
 pub const ENV_BIN: &str = "ZS_BIN";
@@ -215,6 +215,32 @@ impl Binary {
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
         Self::discover_with(ENV_BIN, std::env::split_paths(&path))
+    }
+
+    /// Discover an installed binary, installing it when none is found.
+    ///
+    /// This first calls [`Binary::discover`]. If that returns
+    /// [`Error::BinaryNotFound`], it runs [`Binary::install`], which executes
+    /// the upstream install script and therefore needs network access, `curl`,
+    /// and `bash`. Other discovery errors are returned unchanged.
+    ///
+    /// This is what [`Command::new`] uses by default. When automatic
+    /// installation is not appropriate, use [`Binary::discover`] or
+    /// [`Binary::at`] with [`Command::from_binary`] instead.
+    pub fn discover_or_install() -> Result<Self> {
+        match Self::discover() {
+            Ok(binary) => Ok(binary),
+            Err(Error::BinaryNotFound) => Self::install(),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Build a command line for this binary.
+    ///
+    /// The binary, and its cached capability probe, is retained by the
+    /// returned [`Command`].
+    pub fn command(&self) -> Command {
+        Command::from_binary(self)
     }
 
     /// Resolve `env_var` (when set), else the first executable in `search_paths`.

@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
 use crate::binary::{Capabilities, Preflight};
-use crate::sessions::SessionRecord;
-use crate::{Binary, Error, Result, SystemPrompt};
+use crate::sessions::{SessionRecord, SessionStore};
+use crate::{
+    Agent, Binary, Conversation, Error, PrintOutput, Result, Run, RunOptions, SessionOutput,
+    SystemPrompt,
+};
 
 /// How zerostack runs. Only one mode may be selected; setting a mode replaces
 /// the previous one, so an impossible combination cannot be built.
@@ -162,10 +165,9 @@ impl serde::Serialize for Arg {
 /// Builders consume and return `Self`, so they chain:
 ///
 /// ```no_run
-/// # use zerostack_client_sdk::{Binary, Command, Mode, PermissionMode};
+/// # use zerostack_client_sdk::{Command, Mode, PermissionMode};
 /// # fn main() -> zerostack_client_sdk::Result<()> {
-/// let binary = Binary::discover()?;
-/// let cmd = Command::new(&binary)
+/// let cmd = Command::new()?
 ///     .mode(Mode::Print)
 ///     .permission(PermissionMode::AcceptAll)
 ///     .message("summarise the repo");
@@ -354,18 +356,36 @@ fn normalized_flag(flag: &OsStr) -> OsString {
 }
 
 impl Command {
+    /// Discover zerostack, installing it when missing, and start a command line.
+    ///
+    /// This calls [`Binary::discover_or_install`], so when no `zerostack`
+    /// executable is found it runs the upstream install script. Installation
+    /// downloads code over the network and executes it with `bash`; use
+    /// [`Command::discover`] or [`Command::from_binary`] when that is not
+    /// appropriate.
+    pub fn new() -> Result<Self> {
+        Ok(Binary::discover_or_install()?.command())
+    }
+
+    /// Resolve an installed zerostack binary and start a command line.
+    ///
+    /// Unlike [`Command::new`], this never installs anything.
+    pub fn discover() -> Result<Self> {
+        Ok(Binary::discover()?.command())
+    }
+
     /// Start a command line for `binary`.
     ///
     /// The binary (and its cached capability probe) is retained, so automatic
     /// preflight before spawning does not re-probe on every run.
-    pub fn new(binary: &Binary) -> Self {
+    pub fn from_binary(binary: &Binary) -> Self {
         Self {
             binary: Some(binary.clone()),
             ..Self::from_program(binary.path())
         }
     }
 
-    /// Same as [`Command::new`], for a bare executable path.
+    /// Same as [`Command::from_binary`], for a bare executable path.
     ///
     /// No [`Binary`] is retained, so spawning probes the executable afresh.
     pub fn from_program(program: impl Into<PathBuf>) -> Self {
@@ -395,6 +415,23 @@ impl Command {
     /// Executable path.
     pub fn program(&self) -> &Path {
         &self.program
+    }
+
+    /// The binary retained by [`Command::from_binary`], if any.
+    ///
+    /// A command built with [`Command::from_program`] has no binary until it is
+    /// probed at spawn time.
+    pub fn binary(&self) -> Option<&Binary> {
+        self.binary.as_ref()
+    }
+
+    /// The session store resolved from this command's child environment.
+    ///
+    /// A custom store supplied through [`RunOptions::session_store`] takes
+    /// precedence for runs; this accessor only mirrors zerostack's on-disk
+    /// lookup.
+    pub fn session_store(&self) -> SessionStore {
+        SessionStore::for_command(self)
     }
 
     /// Current mode.
@@ -614,7 +651,7 @@ impl Command {
 
     /// Run one prompt and print the response (`-p/--print`).
     ///
-    /// This is the mode [`Run`](crate::Run) drives. Stdout carries only the
+    /// This is the mode [`Run`] drives. Stdout carries only the
     /// response text unless [`Command::pure_stdout`] is enabled.
     pub fn print(self) -> Self {
         self.mode(Mode::Print)
@@ -640,7 +677,7 @@ impl Command {
     /// `--pure-stdout`: with `-p`, also dump tool calls/results to stdout.
     ///
     /// Off by default: `-p` alone leaves stdout holding only the response
-    /// text, which is what [`Run`](crate::Run) parses. Enable it only when a
+    /// text, which is what [`Run`] parses. Enable it only when a
     /// human will read the transcript; it makes stdout unsuitable for
     /// machine parsing.
     pub fn pure_stdout(self) -> Self {
@@ -1100,10 +1137,9 @@ impl Command {
 
     /// Run without writing a session file (`--no-session`).
     ///
-    /// The run is ephemeral and cannot be continued. [`Agent`](crate::Agent)
+    /// The run is ephemeral and cannot be continued. [`Agent`]
     /// checkpoints require sessions, so the agent API rejects this flag unless
-    /// [`Agent::without_checkpoints`](crate::Agent::without_checkpoints) is
-    /// used.
+    /// [`Agent::without_checkpoints`] is used.
     pub fn no_session(self) -> Self {
         self.flag("--no-session")
     }
@@ -1525,7 +1561,8 @@ impl Command {
 
     /// [`Command::check`] against this command's binary.
     ///
-    /// A binary retained by [`Command::new`] reuses its cached probe; a bare
+    /// A binary retained by [`Command::new`], [`Command::discover`], or
+    /// [`Command::from_binary`] reuses its cached probe; a bare
     /// [`Command::from_program`] probes the executable each time.
     pub fn check_binary(&self) -> Result<()> {
         self.check_binary_with(Preflight::Full)
@@ -1720,6 +1757,108 @@ impl Command {
     }
 }
 
+impl Command {
+    /// Run one prompt and return its response.
+    ///
+    /// This is [`Run::print`] with this command as the subject.
+    pub fn run(&self, prompt: &str) -> Result<PrintOutput> {
+        Run::print(self, prompt)
+    }
+
+    /// Run one prompt with explicit per-run options.
+    pub fn run_with_options(&self, prompt: &str, options: &RunOptions) -> Result<PrintOutput> {
+        Run::print_with_options(self, prompt, options)
+    }
+
+    /// Run one prompt and return the response plus its session record.
+    pub fn run_session(&self, prompt: &str) -> Result<SessionOutput> {
+        Run::print_session(self, prompt)
+    }
+
+    /// Run one prompt with explicit options and return its session record too.
+    pub fn run_session_with_options(
+        &self,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<SessionOutput> {
+        Run::print_session_with_options(self, prompt, options)
+    }
+
+    /// Run this command as-is with default options.
+    ///
+    /// Unlike [`Command::run`], this does not append a prompt or change the
+    /// mode. A non-zero exit is returned as [`Error::Exit`].
+    pub fn execute(&self) -> Result<PrintOutput> {
+        Run::execute(self, &RunOptions::default())
+    }
+
+    /// Run this command as-is with explicit options.
+    pub fn execute_with_options(&self, options: &RunOptions) -> Result<PrintOutput> {
+        Run::execute(self, options)
+    }
+
+    /// Create a named agent for this command.
+    pub fn agent(&self, name: impl Into<String>) -> Agent {
+        Agent::new(self).with_name(name)
+    }
+
+    /// Start a named multi-turn conversation for this command.
+    pub fn conversation(&self, name: impl Into<String>) -> Result<Conversation> {
+        Conversation::with_name(self, name)
+    }
+}
+
+#[cfg(feature = "async")]
+impl Command {
+    /// Async form of [`Command::run`].
+    pub async fn run_async(&self, prompt: &str) -> Result<PrintOutput> {
+        crate::AsyncRun::print(self, prompt).await
+    }
+
+    /// Async form of [`Command::run_with_options`].
+    pub async fn run_with_options_async(
+        &self,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<PrintOutput> {
+        crate::AsyncRun::print_with_options(self, prompt, options).await
+    }
+
+    /// Async form of [`Command::run_session`].
+    pub async fn run_session_async(&self, prompt: &str) -> Result<SessionOutput> {
+        crate::AsyncRun::print_session(self, prompt).await
+    }
+
+    /// Async form of [`Command::run_session_with_options`].
+    pub async fn run_session_with_options_async(
+        &self,
+        prompt: &str,
+        options: &RunOptions,
+    ) -> Result<SessionOutput> {
+        crate::AsyncRun::print_session_with_options(self, prompt, options).await
+    }
+
+    /// Async form of [`Command::execute`].
+    pub async fn execute_async(&self) -> Result<PrintOutput> {
+        crate::AsyncRun::execute(self, &RunOptions::default()).await
+    }
+
+    /// Async form of [`Command::execute_with_options`].
+    pub async fn execute_with_options_async(&self, options: &RunOptions) -> Result<PrintOutput> {
+        crate::AsyncRun::execute(self, options).await
+    }
+
+    /// Create a named async agent for this command.
+    pub fn async_agent(&self, name: impl Into<String>) -> crate::AsyncAgent {
+        crate::AsyncAgent::new(self).with_name(name)
+    }
+
+    /// Start a named async multi-turn conversation for this command.
+    pub fn async_conversation(&self, name: impl Into<String>) -> Result<crate::AsyncConversation> {
+        crate::AsyncConversation::with_name(self, name)
+    }
+}
+
 impl fmt::Debug for Command {
     /// Never prints secret argument values.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1803,6 +1942,18 @@ mod tests {
 
     fn cmd() -> Command {
         Command::from_program("/usr/bin/zerostack")
+    }
+
+    #[test]
+    fn binary_command_retains_the_probe_target() {
+        let binary = Binary::at("/usr/bin/zerostack");
+        for command in [Command::from_binary(&binary), binary.command()] {
+            assert_eq!(command.program(), Path::new("/usr/bin/zerostack"));
+            assert_eq!(
+                command.binary().map(Binary::path),
+                Some(Path::new("/usr/bin/zerostack"))
+            );
+        }
     }
 
     #[test]

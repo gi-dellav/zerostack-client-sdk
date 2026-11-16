@@ -41,7 +41,7 @@ fi"#;
 
 fn command(dir: &Path, name: &str, fail_until: u32) -> Command {
     let binary = support::stub_with_version(dir, name, LOOP_STUB);
-    Command::new(&binary)
+    Command::from_binary(&binary)
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.join("data"))
         .env("STUB_FAIL_UNTIL", fail_until.to_string())
