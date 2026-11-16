@@ -17,11 +17,11 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Agent, AgentCheckpoint, AgentCheckpointStatus, AgentOutput};
-use crate::instance::InstanceId;
-use crate::sessions::SessionRecord;
 use crate::command::Command;
 use crate::error::{Error, Result};
 use crate::fleet::Fleet;
+use crate::instance::InstanceId;
+use crate::sessions::SessionRecord;
 
 /// Settings for one checkpointed [`Loop`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

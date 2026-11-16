@@ -13,10 +13,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::binary::Preflight;
-use crate::status::{InstanceState, Signal, StatusListener};
-use crate::sync::{lock as lock_mutex, wait_timeout};
 use crate::command::Command;
 use crate::error::{Error, Result};
+use crate::status::{InstanceState, Signal, StatusListener};
+use crate::sync::{lock as lock_mutex, wait_timeout};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 

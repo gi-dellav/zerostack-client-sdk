@@ -9,12 +9,12 @@ use crate::agent::{
     Agent, AgentCheckpoint, AgentCheckpointStatus, AgentCheckpoints, AgentExecution, AgentOutput,
     exit_error,
 };
-use crate::instance::InstanceId;
-use crate::r#loop::{LoopAttempt, LoopOutcome};
-use crate::sessions::SessionRecord;
 use crate::command::Command;
 use crate::error::{Error, Result};
+use crate::instance::InstanceId;
+use crate::r#loop::{LoopAttempt, LoopOutcome};
 use crate::run::RunOptions;
+use crate::sessions::SessionRecord;
 
 /// A reusable, checkpointed async agent.
 ///

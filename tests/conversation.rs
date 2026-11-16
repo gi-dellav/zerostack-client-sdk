@@ -5,8 +5,8 @@ mod support;
 use std::time::Duration;
 
 use zerostack_client_sdk::Command;
-use zerostack_client_sdk::conversation::Conversation;
 use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::conversation::Conversation;
 use zerostack_client_sdk::run::RunOptions;
 
 const CONVERSATION_STUB: &str = r#"name=""

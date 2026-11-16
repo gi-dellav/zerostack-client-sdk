@@ -1,4 +1,4 @@
-//! Automatic discovery and the no-argument command constructor.
+//! Automatic discovery and the explicit command constructor.
 
 #![cfg(unix)]
 
@@ -21,7 +21,11 @@ fn command_new_prefers_an_installed_binary() {
     let discovered = Binary::discover_or_install().unwrap();
     assert_eq!(discovered.path(), binary.path());
 
-    let command = Command::new().unwrap();
+    let command = Command::new(true).unwrap();
+    assert_eq!(command.program(), binary.path());
+    assert_eq!(command.binary().map(Binary::path), Some(binary.path()));
+
+    let command = Command::new(false).unwrap();
     assert_eq!(command.program(), binary.path());
     assert_eq!(command.binary().map(Binary::path), Some(binary.path()));
 }

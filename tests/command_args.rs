@@ -4,11 +4,11 @@ mod support;
 
 use std::time::Duration;
 
-use zerostack_client_sdk::instance::{Capture, Instance, SpawnOptions};
 use zerostack_client_sdk::Command;
-use zerostack_client_sdk::error::Error;
-use zerostack_client_sdk::command::Mode;
 use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::command::Mode;
+use zerostack_client_sdk::error::Error;
+use zerostack_client_sdk::instance::{Capture, Instance, SpawnOptions};
 
 const ECHO_STUB: &str = r#"echo "cwd=$PWD"
 for arg in "$@"; do echo "arg=$arg"; done
@@ -77,7 +77,10 @@ fn interactive_mode_never_spawns() {
     let cmd = Command::from_binary(&binary);
     assert_eq!(cmd.mode_flag(), Mode::Interactive);
     let err = Instance::spawn(&cmd, SpawnOptions::default()).unwrap_err();
-    assert!(matches!(err, zerostack_client_sdk::error::Error::InvalidArgs(_)));
+    assert!(matches!(
+        err,
+        zerostack_client_sdk::error::Error::InvalidArgs(_)
+    ));
 }
 
 #[test]

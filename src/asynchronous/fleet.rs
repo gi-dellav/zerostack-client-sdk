@@ -7,14 +7,14 @@ use tokio::task::JoinHandle;
 
 use super::{AsyncAgent, AsyncInstance, AsyncSessionStore};
 use crate::agent::{AgentCheckpointStatus, AgentExecution, AgentOutput, exit_error};
+use crate::command::Command;
+use crate::error::{Error, Result};
 use crate::fleet::{FleetOptions, InstanceSnapshot};
 use crate::instance::{InstanceId, Output, SpawnOptions};
 use crate::run::PrintOutput;
+use crate::run::SessionOutput;
 use crate::sessions::SessionRecord;
 use crate::status::{InstanceState, Signal};
-use crate::command::Command;
-use crate::error::{Error, Result};
-use crate::run::SessionOutput;
 
 const EVENT_QUEUE: usize = 1024;
 

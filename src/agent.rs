@@ -20,13 +20,13 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::instance::InstanceId;
-use crate::r#loop::{Loop, LoopAttempt, LoopOutcome};
-use crate::sessions::{SessionRecord, SessionStore, data_dir, data_dir_for_command};
 use crate::command::Command;
 use crate::error::{Error, Result};
 use crate::fleet::Fleet;
+use crate::instance::InstanceId;
+use crate::r#loop::{Loop, LoopAttempt, LoopOutcome};
 use crate::run::{Run, RunOptions, SessionOutput};
+use crate::sessions::{SessionRecord, SessionStore, data_dir, data_dir_for_command};
 use crate::system_prompt::SystemPrompt;
 
 /// Current on-disk checkpoint schema.

@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::sessions::{SessionRecord, SessionStore};
-use crate::sessions::{parse_session, parse_session_lossy};
 use crate::command::Command;
 use crate::error::{Error, Result};
+use crate::sessions::{SessionRecord, SessionStore};
+use crate::sessions::{parse_session, parse_session_lossy};
 
 /// Async handle on a zerostack `sessions` directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

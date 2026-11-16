@@ -21,7 +21,7 @@
 //! use zerostack_client_sdk::{Command, PermissionMode};
 //!
 //! # fn main() -> zerostack_client_sdk::error::Result<()> {
-//! let cmd = Command::new()?.permission(PermissionMode::ReadOnly);
+//! let cmd = Command::new(false)?.permission(PermissionMode::ReadOnly);
 //! let out = cmd.run("list the files in this repo")?;
 //! println!("{}", out.text);
 //! # Ok(())
@@ -36,10 +36,12 @@
 //! The SDK requires zerostack >=
 //! [`MIN_ZEROSTACK_VERSION`](crate::binary::MIN_ZEROSTACK_VERSION). Spawning
 //! preflights validity, the minimum version, and every feature-gated flag in the
-//! command. [`Command::new`] resolves an installed binary with
-//! [`Binary::discover`] and falls back to [`Binary::install`]; use
-//! [`Command::discover`] or [`Command::from_binary`] when installation must not
-//! happen implicitly.
+//! command. [`Command::new`] takes an `autoinstall` flag: with `true`, it
+//! resolves an installed binary with [`Binary::discover`] and falls back to
+//! [`Binary::install`]; with `false`, it only discovers and returns
+//! [`Error::BinaryNotFound`](crate::error::Error::BinaryNotFound) when nothing
+//! is installed. [`Command::discover`] and [`Command::from_binary`] are the
+//! explicit forms.
 //!
 //! # Extension points
 //!
@@ -85,3 +87,7 @@ pub mod system_prompt;
 pub use binary::Binary;
 pub use command::{Command, PermissionMode};
 pub use instance::Instance;
+
+#[cfg(all(doctest, feature = "async"))]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

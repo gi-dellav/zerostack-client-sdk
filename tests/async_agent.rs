@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::PermissionMode;
 use zerostack_client_sdk::agent::AgentCheckpointStatus;
-use zerostack_client_sdk::r#loop::{LoopAttempt, LoopFailure, LoopOptions};
 use zerostack_client_sdk::asynchronous::AsyncAgent;
 use zerostack_client_sdk::asynchronous::AsyncFleet;
 use zerostack_client_sdk::asynchronous::AsyncLoop;
-use zerostack_client_sdk::Command;
-use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::r#loop::{LoopAttempt, LoopFailure, LoopOptions};
 use zerostack_client_sdk::run::RunOptions;
 
 const ASYNC_AGENT_STUB: &str = r#"count=0

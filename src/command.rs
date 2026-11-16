@@ -170,7 +170,7 @@ impl serde::Serialize for Arg {
 /// # use zerostack_client_sdk::error::Result;
 /// # use zerostack_client_sdk::PermissionMode;
 /// # fn main() -> Result<()> {
-/// let cmd = Command::new()?
+/// let cmd = Command::new(false)?
 ///     .mode(Mode::Print)
 ///     .permission(PermissionMode::AcceptAll)
 ///     .message("summarise the repo");
@@ -359,22 +359,28 @@ fn normalized_flag(flag: &OsStr) -> OsString {
 }
 
 impl Command {
-    /// Discover zerostack, installing it when missing, and start a command line.
+    /// Discover zerostack and start a command line.
     ///
-    /// This calls [`Binary::discover_or_install`], so when no `zerostack`
-    /// executable is found it runs the upstream install script. Installation
-    /// downloads code over the network and executes it with `bash`; use
-    /// [`Command::discover`] or [`Command::from_binary`] when that is not
-    /// appropriate.
-    pub fn new() -> Result<Self> {
-        Ok(Binary::discover_or_install()?.command())
+    /// When `autoinstall` is true, this calls [`Binary::discover_or_install`],
+    /// so a missing `zerostack` executable triggers the upstream install
+    /// script. Installation downloads code over the network and executes it
+    /// with `bash`; pass `false` (or use [`Command::discover`] or
+    /// [`Command::from_binary`]) when that is not appropriate.
+    pub fn new(autoinstall: bool) -> Result<Self> {
+        let binary = if autoinstall {
+            Binary::discover_or_install()?
+        } else {
+            Binary::discover()?
+        };
+        Ok(binary.command())
     }
 
     /// Resolve an installed zerostack binary and start a command line.
     ///
-    /// Unlike [`Command::new`], this never installs anything.
+    /// This is equivalent to [`Command::new`] with `autoinstall = false`; it
+    /// never installs anything.
     pub fn discover() -> Result<Self> {
-        Ok(Binary::discover()?.command())
+        Self::new(false)
     }
 
     /// Start a command line for `binary`.
@@ -1857,7 +1863,10 @@ impl Command {
     }
 
     /// Start a named async multi-turn conversation for this command.
-    pub fn async_conversation(&self, name: impl Into<String>) -> Result<crate::asynchronous::AsyncConversation> {
+    pub fn async_conversation(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<crate::asynchronous::AsyncConversation> {
         crate::asynchronous::AsyncConversation::with_name(self, name)
     }
 }

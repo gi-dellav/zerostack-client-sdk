@@ -7,15 +7,15 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zerostack_client_sdk::asynchronous::{AsyncInstance, AsyncSessionStore};
-use zerostack_client_sdk::instance::{SpawnOptions, StdinMode};
-use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::PermissionMode;
 use zerostack_client_sdk::asynchronous::AsyncAgent;
 use zerostack_client_sdk::asynchronous::AsyncFleet;
 use zerostack_client_sdk::asynchronous::AsyncLoop;
-use zerostack_client_sdk::Command;
-use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::asynchronous::{AsyncInstance, AsyncSessionStore};
+use zerostack_client_sdk::instance::{SpawnOptions, StdinMode};
 use zerostack_client_sdk::run::RunOptions;
+use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
 
 fn cmd(binary: &zerostack_client_sdk::Binary, dir: &std::path::Path, name: &str) -> Command {
     Command::from_binary(binary)

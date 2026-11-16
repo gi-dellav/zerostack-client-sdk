@@ -4,9 +4,9 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use zerostack_client_sdk::sessions::SessionStore;
 use zerostack_client_sdk::Command;
 use zerostack_client_sdk::error::Error;
+use zerostack_client_sdk::sessions::SessionStore;
 
 const SESSION_A: &str = r#"{
   "id": "aaaaaaaa-1111",
@@ -401,7 +401,8 @@ impl zerostack_client_sdk::sessions::SessionSource for AcceptAnyId {
 
     fn list(
         &self,
-    ) -> zerostack_client_sdk::error::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>> {
+    ) -> zerostack_client_sdk::error::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>>
+    {
         Ok(Vec::new())
     }
 }

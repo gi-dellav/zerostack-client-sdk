@@ -26,12 +26,13 @@ zerostack's documented status-signal protocol; see `docs/STATUS_SIGNALS.md` in t
 This SDK requires **zerostack >= 1.8.0** (`MIN_ZEROSTACK_VERSION`); it is tested against 1.8.5.
 `Instance::spawn` probes the binary, rejects older versions, and preflights every feature-gated flag
 in the command with a rebuild hint. Probes are cached when the command retains a `Binary`
-(`Command::new`, `Command::discover`, or `Command::from_binary`); `Command::from_program`
+(`Command::new(..)`, `Command::discover`, or `Command::from_binary`); `Command::from_program`
 re-probes on each spawn. `Command::check` performs the same preflight manually.
 
-`Command::new()` calls `Binary::discover_or_install()`: if no installed binary is found, it runs the
-upstream install script. Use `Command::discover()` or `Command::from_binary()` when installation
-must not happen implicitly.
+`Command::new(true)` calls `Binary::discover_or_install()`: if no installed binary is found, it runs
+the upstream install script. `Command::new(false)` only discovers and returns
+`Error::BinaryNotFound` when nothing is installed, matching `Command::discover()`; use either when
+installation must not happen implicitly.
 
 Preflight can be tuned with `Preflight::{Full, VersionOnly, Off}` on `SpawnOptions`,
 `RunOptions`, or `FleetOptions`. `Binary::with_min_version` and
@@ -41,7 +42,7 @@ recommended: unsupported flags then fail after spawn instead of before it.
 
 | SDK | zerostack |
 | --- | --- |
-| 0.1.x | >= 1.8.0, tested with 1.8.5 |
+| 1.0.x | >= 1.8.0, tested with 1.8.5 |
 
 ## Platform support
 
@@ -59,7 +60,7 @@ hint instead of an opaque OS error. `FleetOptions::status_dir` defaults to `/tmp
 If zerostack is not installed, the SDK can run the upstream install script for you:
 
 ```rust,no_run
-# fn main() -> zerostack_client_sdk::Result<()> {
+# fn main() -> zerostack_client_sdk::error::Result<()> {
 use zerostack_client_sdk::Binary;
 
 let binary = Binary::install()?;
@@ -81,8 +82,8 @@ Linux and macOS.
 ```rust,no_run
 use zerostack_client_sdk::{Command, PermissionMode};
 
-# fn main() -> zerostack_client_sdk::Result<()> {
-let cmd = Command::new()?
+# fn main() -> zerostack_client_sdk::error::Result<()> {
+let cmd = Command::new(false)?
     .permission(PermissionMode::ReadOnly)
     .name("sdk-run");
 
@@ -101,13 +102,14 @@ println!("{session:?}");
 Enable the optional feature for a native-Tokio supervision layer:
 
 ```toml
-zerostack-client-sdk = { version = "0.1", features = ["async"] }
+zerostack-client-sdk = { version = "1.0", features = ["async"] }
 ```
 
 ```rust,no_run
-use zerostack_client_sdk::{AsyncFleet, Command, PermissionMode};
+use zerostack_client_sdk::asynchronous::AsyncFleet;
+use zerostack_client_sdk::{Command, PermissionMode};
 
-# async fn example() -> zerostack_client_sdk::Result<()> {
+# async fn example() -> zerostack_client_sdk::error::Result<()> {
 let cmd = Command::discover()?
     .permission(PermissionMode::ReadOnly)
     .name("sdk-async");
@@ -144,8 +146,9 @@ for every descendant to exit.
 Raw escape hatches cover flags and modes added by newer zerostack releases:
 
 ```rust,no_run
-# use zerostack_client_sdk::{Command, Error};
-# fn main() -> Result<(), Error> {
+# use zerostack_client_sdk::command::Command;
+# use zerostack_client_sdk::error::Result;
+# fn main() -> Result<()> {
 let command = Command::from_program("/usr/bin/zerostack")
     .custom_mode("acp")
     .custom_permission("--my-permission")
@@ -174,8 +177,9 @@ not recommended.
 run a hook immediately before the process starts:
 
 ```rust,no_run
-# use zerostack_client_sdk::{Command, Instance, SpawnHook, SpawnOptions, StdinMode};
-# fn main() -> zerostack_client_sdk::Result<()> {
+# use zerostack_client_sdk::command::Command;
+# use zerostack_client_sdk::instance::{Instance, SpawnHook, SpawnOptions, StdinMode};
+# fn main() -> zerostack_client_sdk::error::Result<()> {
 # let command = Command::from_program("/usr/bin/zerostack");
 let hook = SpawnHook::new(|command| {
     command.env("RUST_BACKTRACE", "1");
@@ -213,11 +217,14 @@ object can hold them together:
 
 ```rust,no_run
 # use std::sync::Arc;
-# use zerostack_client_sdk::{Agent, Command, RunOptions, SessionStore};
+# use zerostack_client_sdk::agent::{Agent, CheckpointStore};
+# use zerostack_client_sdk::command::Command;
+# use zerostack_client_sdk::run::RunOptions;
+# use zerostack_client_sdk::sessions::{SessionSource, SessionStore};
 # fn example(
-#     source: Arc<dyn zerostack_client_sdk::SessionSource>,
-#     checkpoints: Arc<dyn zerostack_client_sdk::CheckpointStore>,
-# ) -> zerostack_client_sdk::Result<()> {
+#     source: Arc<dyn SessionSource>,
+#     checkpoints: Arc<dyn CheckpointStore>,
+# ) -> zerostack_client_sdk::error::Result<()> {
 let store = SessionStore::with_source("/var/lib/my-app", source);
 let command = Command::from_binary(&zerostack_client_sdk::Binary::at("/usr/bin/zerostack"))
     .data_dir("/var/lib/my-app");
@@ -246,10 +253,12 @@ per-turn token/cost usage. Checkpoints need session persistence, so a command
 with `--no-session` is rejected unless you call `without_checkpoints()`.
 
 ```rust,no_run
-# fn main() -> zerostack_client_sdk::Result<()> {
-use zerostack_client_sdk::{Agent, Loop, LoopOptions, PermissionMode};
+# fn main() -> zerostack_client_sdk::error::Result<()> {
+use zerostack_client_sdk::agent::Agent;
+use zerostack_client_sdk::r#loop::{Loop, LoopOptions};
+use zerostack_client_sdk::PermissionMode;
 
-let command = zerostack_client_sdk::Command::new()?
+let command = zerostack_client_sdk::Command::new(false)?
     .permission(PermissionMode::AcceptAll)
     .data_dir("/tmp/zs-data");
 
@@ -288,9 +297,10 @@ do the corresponding session work outside an agent.
 A loop can also drive a raw command without constructing an `Agent` first:
 
 ```rust,no_run
-# fn main() -> zerostack_client_sdk::Result<()> {
+# fn main() -> zerostack_client_sdk::error::Result<()> {
+# use zerostack_client_sdk::r#loop::Loop;
 # let command = zerostack_client_sdk::Command::from_program("/usr/bin/zerostack");
-let outcome = zerostack_client_sdk::Loop::with_command(&command, |attempt| {
+let outcome = Loop::with_command(&command, |attempt| {
     attempt.output.as_ref().is_some_and(|output| output.success())
 })
 .with_name("my-loop")
@@ -312,10 +322,12 @@ Loops can adapt between attempts. `Loop::try_new` accepts a fallible check,
 delay. `AsyncLoop::new_async` accepts an async check and the same prompt/hook/backoff methods.
 
 ```rust,no_run
-# fn main() -> zerostack_client_sdk::Result<()> {
+# fn main() -> zerostack_client_sdk::error::Result<()> {
+# use zerostack_client_sdk::agent::Agent;
+# use zerostack_client_sdk::r#loop::Loop;
 # let command = zerostack_client_sdk::Command::from_program("/usr/bin/zerostack");
-let outcome = zerostack_client_sdk::Loop::try_new(
-    zerostack_client_sdk::Agent::new(&command),
+let outcome = Loop::try_new(
+    Agent::new(&command),
     |attempt| Ok(attempt.exit_code() == Some(0)),
 )
 .with_prompt_fn(|attempt| {

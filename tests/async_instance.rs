@@ -7,11 +7,11 @@ mod support;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
+use zerostack_client_sdk::Command;
 use zerostack_client_sdk::asynchronous::AsyncInstance;
+use zerostack_client_sdk::error::Error;
 use zerostack_client_sdk::instance::{InstanceId, SpawnOptions};
 use zerostack_client_sdk::status::{InstanceState, Signal};
-use zerostack_client_sdk::Command;
-use zerostack_client_sdk::error::Error;
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);

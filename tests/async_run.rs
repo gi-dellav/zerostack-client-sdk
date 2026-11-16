@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::PermissionMode;
 use zerostack_client_sdk::asynchronous::AsyncConversation;
 use zerostack_client_sdk::asynchronous::AsyncRun;
-use zerostack_client_sdk::Command;
 use zerostack_client_sdk::error::Error;
-use zerostack_client_sdk::PermissionMode;
 use zerostack_client_sdk::run::RunOptions;
+use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
 
 fn stub_command(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);

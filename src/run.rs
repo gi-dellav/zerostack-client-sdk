@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::binary::Preflight;
-use crate::instance::{Capture, Instance, Output, OutputObserver, SpawnOptions};
-use crate::sessions::{SessionRecord, SessionStore};
 use crate::command::{Command, Mode};
 use crate::error::{Error, Result};
+use crate::instance::{Capture, Instance, Output, OutputObserver, SpawnOptions};
+use crate::sessions::{SessionRecord, SessionStore};
 
 /// Default wall-clock budget for a one-shot run.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);

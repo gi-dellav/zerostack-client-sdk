@@ -12,6 +12,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::AsyncStatusListener;
+use crate::command::Command;
+use crate::error::{Error, Result};
 #[cfg(unix)]
 use crate::instance::kill_group;
 use crate::instance::{Capture, InstanceId};
@@ -21,8 +23,6 @@ use crate::instance::{
 };
 use crate::status::{InstanceState, Signal};
 use crate::sync::lock as lock_mutex;
-use crate::command::Command;
-use crate::error::{Error, Result};
 
 /// A running (or finished) zerostack process driven by Tokio.
 ///

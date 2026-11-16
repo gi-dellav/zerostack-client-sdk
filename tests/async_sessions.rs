@@ -118,7 +118,8 @@ impl zerostack_client_sdk::sessions::SessionSource for AcceptAnyId {
 
     fn list(
         &self,
-    ) -> zerostack_client_sdk::error::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>> {
+    ) -> zerostack_client_sdk::error::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>>
+    {
         Ok(Vec::new())
     }
 }

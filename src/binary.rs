@@ -225,9 +225,11 @@ impl Binary {
     /// the upstream install script and therefore needs network access, `curl`,
     /// and `bash`. Other discovery errors are returned unchanged.
     ///
-    /// This is what [`Command::new`] uses by default. When automatic
-    /// installation is not appropriate, use [`Binary::discover`] or
-    /// [`Binary::at`] with [`Command::from_binary`] instead.
+    /// This is what [`Command::new`](crate::command::Command::new) uses when
+    /// its `autoinstall` argument is `true`. When automatic installation is not
+    /// appropriate, pass `false` or use [`Binary::discover`] or [`Binary::at`]
+    /// with [`Command::from_binary`](crate::command::Command::from_binary)
+    /// instead.
     pub fn discover_or_install() -> Result<Self> {
         match Self::discover() {
             Ok(binary) => Ok(binary),

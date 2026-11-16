@@ -1,11 +1,11 @@
 //! Async multi-turn conversations across separate headless runs.
 
 use super::{AsyncRun, AsyncSessionStore};
-use crate::instance::InstanceId;
-use crate::sessions::SessionRecord;
 use crate::command::Command;
 use crate::error::{Error, Result};
+use crate::instance::InstanceId;
 use crate::run::{RunOptions, SessionOutput};
+use crate::sessions::SessionRecord;
 
 /// A stateful async conversation backed by zerostack sessions.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

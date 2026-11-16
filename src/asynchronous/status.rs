@@ -18,9 +18,9 @@ mod unix {
     use tokio::sync::{mpsc, watch};
     use tokio::task::JoinHandle;
 
+    use crate::error::{Error, Result};
     use crate::status::{InstanceState, Signal, apply};
     use crate::sync::lock;
-    use crate::error::{Error, Result};
 
     const SUBSCRIBER_QUEUE: usize = 1024;
 
@@ -215,8 +215,8 @@ mod fallback {
 
     use tokio::sync::mpsc;
 
-    use crate::status::{InstanceState, Signal};
     use crate::error::{Error, Result};
+    use crate::status::{InstanceState, Signal};
 
     /// Non-Unix stand-in: the status protocol requires Unix domain sockets.
     #[derive(Debug)]

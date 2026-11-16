@@ -1,6 +1,6 @@
 [package]
 name = "zerostack-client-sdk"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Rust SDK for managing zerostack instances (CLI processes)"
@@ -8,6 +8,7 @@ license = "MIT"
 readme = "README.md"
 repository = "https://github.com/gi-dellav/zerostack-client-sdk"
 documentation = "https://docs.rs/zerostack-client-sdk"
+keywords = ["ai", "llm", "agent", "zerostack", "sdk", "cli"]
 
 [features]
 default = []

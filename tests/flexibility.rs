@@ -9,19 +9,19 @@ use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zerostack_client_sdk::agent::{AgentCheckpoint, CheckpointStore};
-use zerostack_client_sdk::binary::Capabilities;
-use zerostack_client_sdk::instance::{Capture, Instance, SpawnHook, SpawnOptions, StdinMode};
-use zerostack_client_sdk::r#loop::{Loop, LoopFailure, LoopOptions};
-use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
-use zerostack_client_sdk::agent::Agent;
 use zerostack_client_sdk::Binary;
 use zerostack_client_sdk::Command;
-use zerostack_client_sdk::fleet::Fleet;
 use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::agent::Agent;
+use zerostack_client_sdk::agent::{AgentCheckpoint, CheckpointStore};
+use zerostack_client_sdk::binary::Capabilities;
 use zerostack_client_sdk::binary::Preflight;
+use zerostack_client_sdk::fleet::Fleet;
+use zerostack_client_sdk::instance::{Capture, Instance, SpawnHook, SpawnOptions, StdinMode};
+use zerostack_client_sdk::r#loop::{Loop, LoopFailure, LoopOptions};
 use zerostack_client_sdk::run::Run;
 use zerostack_client_sdk::run::RunOptions;
+use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
 
 fn cmd(binary: &Binary, body: &str, dir: &std::path::Path, name: &str) -> Command {
     let _ = body;

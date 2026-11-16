@@ -133,8 +133,8 @@ mod unix {
     use std::time::{Duration, Instant};
 
     use super::{InstanceState, Signal, apply};
-    use crate::sync::{lock, wait, wait_timeout};
     use crate::error::{Error, Result};
+    use crate::sync::{lock, wait, wait_timeout};
 
     /// Per-subscriber queue bound. `dispatch` never blocks: a slow subscriber
     /// loses signals instead of stalling the accept loop.

@@ -12,13 +12,13 @@ use tokio::time::Instant;
 
 use super::{AsyncAgent, AsyncFleet};
 use crate::agent::{AgentCheckpoint, AgentCheckpointStatus};
+use crate::command::Command;
+use crate::error::{Error, Result};
 use crate::instance::InstanceId;
 use crate::r#loop::{
     AttemptEndHook, AttemptStartHook, BackoffFn, LoopAttempt, LoopFailure, LoopOptions,
     LoopOutcome, PromptFn,
 };
-use crate::command::Command;
-use crate::error::{Error, Result};
 
 /// A checkpointed retry loop for async agents.
 ///
