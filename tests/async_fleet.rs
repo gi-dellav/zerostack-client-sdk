@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 use zerostack_client_sdk::status::{InstanceState, Signal};
-use zerostack_client_sdk::{AsyncFleet, Command, Error};
+use zerostack_client_sdk::asynchronous::AsyncFleet;
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::error::Error;
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

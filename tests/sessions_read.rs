@@ -5,7 +5,8 @@ mod support;
 use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::sessions::SessionStore;
-use zerostack_client_sdk::{Command, Error};
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::error::Error;
 
 const SESSION_A: &str = r#"{
   "id": "aaaaaaaa-1111",
@@ -115,7 +116,7 @@ fn loading_a_missing_or_corrupt_session_is_an_error() {
     assert!(store.load("missing").is_err());
     assert!(matches!(
         store.load("broken"),
-        Err(zerostack_client_sdk::Error::Protocol(_))
+        Err(zerostack_client_sdk::error::Error::Protocol(_))
     ));
 }
 
@@ -392,7 +393,7 @@ impl zerostack_client_sdk::sessions::SessionSource for AcceptAnyId {
     fn load(
         &self,
         id: &str,
-    ) -> zerostack_client_sdk::Result<zerostack_client_sdk::sessions::SessionRecord> {
+    ) -> zerostack_client_sdk::error::Result<zerostack_client_sdk::sessions::SessionRecord> {
         let mut record = zerostack_client_sdk::sessions::SessionRecord::default();
         record.id = id.to_string();
         Ok(record)
@@ -400,7 +401,7 @@ impl zerostack_client_sdk::sessions::SessionSource for AcceptAnyId {
 
     fn list(
         &self,
-    ) -> zerostack_client_sdk::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>> {
+    ) -> zerostack_client_sdk::error::Result<Vec<zerostack_client_sdk::sessions::SessionRecord>> {
         Ok(Vec::new())
     }
 }

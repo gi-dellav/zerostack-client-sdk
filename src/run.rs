@@ -6,7 +6,8 @@ use std::time::Duration;
 use crate::binary::Preflight;
 use crate::instance::{Capture, Instance, Output, OutputObserver, SpawnOptions};
 use crate::sessions::{SessionRecord, SessionStore};
-use crate::{Command, Error, Mode, Result};
+use crate::command::{Command, Mode};
+use crate::error::{Error, Result};
 
 /// Default wall-clock budget for a one-shot run.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);

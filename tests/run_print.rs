@@ -7,7 +7,12 @@ use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::sessions::SessionStore;
 use zerostack_client_sdk::status::StatusListener;
-use zerostack_client_sdk::{Binary, Command, Error, PermissionMode, Run, RunOptions};
+use zerostack_client_sdk::Binary;
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::error::Error;
+use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::run::Run;
+use zerostack_client_sdk::run::RunOptions;
 
 fn stub_command(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);
@@ -34,7 +39,7 @@ fn print_does_not_mutate_the_callers_command() {
 
     let _ = Run::print(&command, "p").unwrap();
     assert_eq!(format!("{command}"), before);
-    assert_eq!(command.mode_flag(), zerostack_client_sdk::Mode::Interactive);
+    assert_eq!(command.mode_flag(), zerostack_client_sdk::command::Mode::Interactive);
 }
 
 #[test]
@@ -347,7 +352,7 @@ fn config_runs_the_resolved_configuration_mode() {
 
     let out = Run::config(&command).unwrap();
     assert_eq!(out.text, "config-text");
-    assert_eq!(command.mode_flag(), zerostack_client_sdk::Mode::Interactive);
+    assert_eq!(command.mode_flag(), zerostack_client_sdk::command::Mode::Interactive);
 }
 
 #[test]

@@ -7,7 +7,9 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::status::{InstanceState, Signal};
-use zerostack_client_sdk::{Command, Error, Fleet};
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::error::Error;
+use zerostack_client_sdk::fleet::Fleet;
 
 fn cmd(dir: &std::path::Path, body: &str) -> Command {
     // One file per stub: rewriting a script that a live instance is still

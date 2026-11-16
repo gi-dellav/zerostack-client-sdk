@@ -5,7 +5,9 @@ use std::time::Duration;
 use super::{AsyncInstance, AsyncSessionStore};
 use crate::run::{DEFAULT_TIMEOUT, PrintOutput, tail};
 use crate::sessions::SessionRecord;
-use crate::{Command, Error, Mode, Result, RunOptions, SessionOutput};
+use crate::command::{Command, Mode};
+use crate::error::{Error, Result};
+use crate::run::{RunOptions, SessionOutput};
 
 /// Async convenience entry points for single-prompt runs.
 ///

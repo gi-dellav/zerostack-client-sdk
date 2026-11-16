@@ -2,7 +2,8 @@
 
 mod support;
 
-use zerostack_client_sdk::{Binary, Error};
+use zerostack_client_sdk::Binary;
+use zerostack_client_sdk::error::Error;
 
 #[test]
 fn discover_returns_an_existing_binary_or_a_clear_error() {

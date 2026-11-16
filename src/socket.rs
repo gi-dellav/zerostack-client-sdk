@@ -10,7 +10,7 @@ mod unix {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
 
-    use crate::{Error, Result};
+    use crate::error::{Error, Result};
 
     /// Bind `path` after rejecting anything that is not a stale socket.
     ///

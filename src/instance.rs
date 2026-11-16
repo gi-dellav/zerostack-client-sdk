@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::binary::Preflight;
 use crate::status::{InstanceState, Signal, StatusListener};
 use crate::sync::{lock as lock_mutex, wait_timeout};
-use crate::{Command, Error, Result};
+use crate::command::Command;
+use crate::error::{Error, Result};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -194,7 +195,7 @@ pub enum Capture {
     /// cannot grow the SDK's heap.
     ///
     /// New files are owner-only (0600 on Unix) and are never overwritten: an
-    /// existing path makes spawn fail with [`crate::Error::Io`]. Missing
+    /// existing path makes spawn fail with [`crate::error::Error::Io`]. Missing
     /// directories are created with mode 0700 on Unix.
     Files {
         /// Directory for the capture files; created on spawn.

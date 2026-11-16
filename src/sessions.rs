@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::{Command, Error, Result};
+use crate::command::Command;
+use crate::error::{Error, Result};
 
 /// A conversation role stored in a session file.
 ///

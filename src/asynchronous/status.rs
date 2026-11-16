@@ -20,7 +20,7 @@ mod unix {
 
     use crate::status::{InstanceState, Signal, apply};
     use crate::sync::lock;
-    use crate::{Error, Result};
+    use crate::error::{Error, Result};
 
     const SUBSCRIBER_QUEUE: usize = 1024;
 
@@ -216,7 +216,7 @@ mod fallback {
     use tokio::sync::mpsc;
 
     use crate::status::{InstanceState, Signal};
-    use crate::{Error, Result};
+    use crate::error::{Error, Result};
 
     /// Non-Unix stand-in: the status protocol requires Unix domain sockets.
     #[derive(Debug)]

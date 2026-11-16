@@ -4,7 +4,10 @@ mod support;
 
 use std::time::Duration;
 
-use zerostack_client_sdk::{Command, Conversation, PermissionMode, RunOptions};
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::conversation::Conversation;
+use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::run::RunOptions;
 
 const CONVERSATION_STUB: &str = r#"name=""
 session=""
@@ -86,7 +89,7 @@ fn resuming_an_unknown_session_is_an_error() {
     let cmd = command(dir.path());
     let err = Conversation::resume(&cmd, "missing").unwrap_err();
     assert!(
-        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        matches!(err, zerostack_client_sdk::error::Error::InvalidArgs(_)),
         "{err}"
     );
 }
@@ -102,7 +105,7 @@ fn conversations_reject_ephemeral_commands() {
         Conversation::resume(&cmd, "missing").unwrap_err(),
     ] {
         assert!(
-            matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+            matches!(err, zerostack_client_sdk::error::Error::InvalidArgs(_)),
             "{err}"
         );
     }

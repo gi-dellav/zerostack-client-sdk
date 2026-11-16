@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(unix))]
 use std::time::Duration;
 
-use crate::{Error, Result};
+use crate::error::{Error, Result};
 
 /// A held lock for one session name.
 ///

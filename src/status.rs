@@ -134,7 +134,7 @@ mod unix {
 
     use super::{InstanceState, Signal, apply};
     use crate::sync::{lock, wait, wait_timeout};
-    use crate::{Error, Result};
+    use crate::error::{Error, Result};
 
     /// Per-subscriber queue bound. `dispatch` never blocks: a slow subscriber
     /// loses signals instead of stalling the accept loop.
@@ -380,7 +380,7 @@ mod fallback {
     use std::time::Duration;
 
     use super::{InstanceState, Signal};
-    use crate::{Error, Result};
+    use crate::error::{Error, Result};
 
     /// Non-Unix stand-in: zerostack's status protocol is a Unix socket, so the
     /// listener can never be bound here.

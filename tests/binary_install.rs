@@ -4,7 +4,8 @@
 
 mod support;
 
-use zerostack_client_sdk::{Binary, Command};
+use zerostack_client_sdk::Binary;
+use zerostack_client_sdk::Command;
 
 #[test]
 fn command_new_prefers_an_installed_binary() {

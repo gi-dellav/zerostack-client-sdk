@@ -9,7 +9,11 @@ use std::time::Duration;
 
 use zerostack_client_sdk::agent::AgentCheckpointStatus;
 use zerostack_client_sdk::r#loop::{Loop, LoopAttempt, LoopFailure, LoopOptions};
-use zerostack_client_sdk::{Agent, Command, Error, Fleet, PermissionMode};
+use zerostack_client_sdk::agent::Agent;
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::error::Error;
+use zerostack_client_sdk::fleet::Fleet;
+use zerostack_client_sdk::PermissionMode;
 
 /// Writes one session per attempt and exits non-zero while the attempt counter
 /// is below `STUB_FAIL_UNTIL`.

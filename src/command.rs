@@ -9,12 +9,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 
-use crate::binary::{Capabilities, Preflight};
+use crate::agent::Agent;
+use crate::binary::{Binary, Capabilities, Preflight};
+use crate::conversation::Conversation;
+use crate::error::{Error, Result};
+use crate::run::{PrintOutput, Run, RunOptions, SessionOutput};
 use crate::sessions::{SessionRecord, SessionStore};
-use crate::{
-    Agent, Binary, Conversation, Error, PrintOutput, Result, Run, RunOptions, SessionOutput,
-    SystemPrompt,
-};
+use crate::system_prompt::SystemPrompt;
 
 /// How zerostack runs. Only one mode may be selected; setting a mode replaces
 /// the previous one, so an impossible combination cannot be built.
@@ -165,8 +166,10 @@ impl serde::Serialize for Arg {
 /// Builders consume and return `Self`, so they chain:
 ///
 /// ```no_run
-/// # use zerostack_client_sdk::{Command, Mode, PermissionMode};
-/// # fn main() -> zerostack_client_sdk::Result<()> {
+/// # use zerostack_client_sdk::command::{Command, Mode};
+/// # use zerostack_client_sdk::error::Result;
+/// # use zerostack_client_sdk::PermissionMode;
+/// # fn main() -> Result<()> {
 /// let cmd = Command::new()?
 ///     .mode(Mode::Print)
 ///     .permission(PermissionMode::AcceptAll)
@@ -1812,7 +1815,7 @@ impl Command {
 impl Command {
     /// Async form of [`Command::run`].
     pub async fn run_async(&self, prompt: &str) -> Result<PrintOutput> {
-        crate::AsyncRun::print(self, prompt).await
+        crate::asynchronous::AsyncRun::print(self, prompt).await
     }
 
     /// Async form of [`Command::run_with_options`].
@@ -1821,12 +1824,12 @@ impl Command {
         prompt: &str,
         options: &RunOptions,
     ) -> Result<PrintOutput> {
-        crate::AsyncRun::print_with_options(self, prompt, options).await
+        crate::asynchronous::AsyncRun::print_with_options(self, prompt, options).await
     }
 
     /// Async form of [`Command::run_session`].
     pub async fn run_session_async(&self, prompt: &str) -> Result<SessionOutput> {
-        crate::AsyncRun::print_session(self, prompt).await
+        crate::asynchronous::AsyncRun::print_session(self, prompt).await
     }
 
     /// Async form of [`Command::run_session_with_options`].
@@ -1835,27 +1838,27 @@ impl Command {
         prompt: &str,
         options: &RunOptions,
     ) -> Result<SessionOutput> {
-        crate::AsyncRun::print_session_with_options(self, prompt, options).await
+        crate::asynchronous::AsyncRun::print_session_with_options(self, prompt, options).await
     }
 
     /// Async form of [`Command::execute`].
     pub async fn execute_async(&self) -> Result<PrintOutput> {
-        crate::AsyncRun::execute(self, &RunOptions::default()).await
+        crate::asynchronous::AsyncRun::execute(self, &RunOptions::default()).await
     }
 
     /// Async form of [`Command::execute_with_options`].
     pub async fn execute_with_options_async(&self, options: &RunOptions) -> Result<PrintOutput> {
-        crate::AsyncRun::execute(self, options).await
+        crate::asynchronous::AsyncRun::execute(self, options).await
     }
 
     /// Create a named async agent for this command.
-    pub fn async_agent(&self, name: impl Into<String>) -> crate::AsyncAgent {
-        crate::AsyncAgent::new(self).with_name(name)
+    pub fn async_agent(&self, name: impl Into<String>) -> crate::asynchronous::AsyncAgent {
+        crate::asynchronous::AsyncAgent::new(self).with_name(name)
     }
 
     /// Start a named async multi-turn conversation for this command.
-    pub fn async_conversation(&self, name: impl Into<String>) -> Result<crate::AsyncConversation> {
-        crate::AsyncConversation::with_name(self, name)
+    pub fn async_conversation(&self, name: impl Into<String>) -> Result<crate::asynchronous::AsyncConversation> {
+        crate::asynchronous::AsyncConversation::with_name(self, name)
     }
 }
 

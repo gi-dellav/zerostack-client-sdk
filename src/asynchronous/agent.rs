@@ -12,11 +12,13 @@ use crate::agent::{
 use crate::instance::InstanceId;
 use crate::r#loop::{LoopAttempt, LoopOutcome};
 use crate::sessions::SessionRecord;
-use crate::{Command, Error, Result, RunOptions};
+use crate::command::Command;
+use crate::error::{Error, Result};
+use crate::run::RunOptions;
 
 /// A reusable, checkpointed async agent.
 ///
-/// This mirrors [`crate::Agent`] but executes attempts with [`AsyncRun`].
+/// This mirrors [`crate::agent::Agent`] but executes attempts with [`AsyncRun`].
 /// Checkpoint files are small and use the synchronous JSON store; the async
 /// methods move that I/O to Tokio's blocking pool.
 #[derive(Debug, Clone, Serialize, Deserialize)]

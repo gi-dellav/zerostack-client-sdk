@@ -17,11 +17,12 @@ use crate::r#loop::{
     AttemptEndHook, AttemptStartHook, BackoffFn, LoopAttempt, LoopFailure, LoopOptions,
     LoopOutcome, PromptFn,
 };
-use crate::{Command, Error, Result};
+use crate::command::Command;
+use crate::error::{Error, Result};
 
 /// A checkpointed retry loop for async agents.
 ///
-/// Mirrors [`crate::Loop`] and can drive either an [`AsyncAgent`] or a raw
+/// Mirrors [`crate::r#loop::Loop`] and can drive either an [`AsyncAgent`] or a raw
 /// [`Command`] through [`AsyncLoop::with_command`]. The check is a synchronous
 /// Rust closure; it should not block for long because it runs on the async task.
 type BoxCheckFuture = Pin<Box<dyn Future<Output = Result<bool>> + Send>>;

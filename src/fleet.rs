@@ -11,11 +11,12 @@ const EVENT_QUEUE: usize = 1024;
 
 use crate::agent::{Agent, AgentExecution, AgentOutput, exit_error};
 use crate::binary::Preflight;
+use crate::command::Command;
+use crate::error::{Error, Result};
 use crate::instance::{Capture, ExitStatus, Instance, InstanceId, Output, SpawnOptions};
-use crate::run::PrintOutput;
+use crate::run::{PrintOutput, SessionOutput};
 use crate::sessions::{SessionRecord, SessionStore};
 use crate::status::{InstanceState, Signal};
-use crate::{Command, Error, Result, SessionOutput};
 
 /// Fleet-wide defaults.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28,7 +29,7 @@ pub struct FleetOptions {
     ///
     /// The default uses a short temp directory because Unix socket paths are
     /// limited to roughly 100 bytes. A long custom directory is rejected by
-    /// [`crate::status::StatusListener::bind`] with [`crate::Error::InvalidArgs`].
+    /// [`crate::status::StatusListener::bind`] with [`crate::error::Error::InvalidArgs`].
     pub status_dir: Option<PathBuf>,
     /// Upper bound on concurrently live instances; [`Fleet::spawn`] blocks
     /// while the fleet is full. `usize::MAX` means unlimited.
@@ -414,7 +415,7 @@ impl Fleet {
         output
     }
 
-    /// Run one raw agent attempt through the fleet for a [`crate::Loop`].
+    /// Run one raw agent attempt through the fleet for a [`crate::r#loop::Loop`].
     ///
     /// This does not write checkpoints; the loop owns them. The instance is
     /// removed from the fleet after its output is collected.

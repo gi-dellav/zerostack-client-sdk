@@ -10,9 +10,12 @@ use std::time::Duration;
 use zerostack_client_sdk::asynchronous::{AsyncInstance, AsyncSessionStore};
 use zerostack_client_sdk::instance::{SpawnOptions, StdinMode};
 use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
-use zerostack_client_sdk::{
-    AsyncAgent, AsyncFleet, AsyncLoop, Command, PermissionMode, RunOptions,
-};
+use zerostack_client_sdk::asynchronous::AsyncAgent;
+use zerostack_client_sdk::asynchronous::AsyncFleet;
+use zerostack_client_sdk::asynchronous::AsyncLoop;
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::run::RunOptions;
 
 fn cmd(binary: &zerostack_client_sdk::Binary, dir: &std::path::Path, name: &str) -> Command {
     Command::from_binary(binary)
@@ -62,15 +65,15 @@ async fn async_instance_pipes_stdin_and_tees_output() {
 struct MemorySessions(Vec<SessionRecord>);
 
 impl SessionSource for MemorySessions {
-    fn load(&self, id: &str) -> zerostack_client_sdk::Result<SessionRecord> {
+    fn load(&self, id: &str) -> zerostack_client_sdk::error::Result<SessionRecord> {
         self.0
             .iter()
             .find(|record| record.id == id)
             .cloned()
-            .ok_or_else(|| zerostack_client_sdk::Error::InvalidArgs(format!("no {id}")))
+            .ok_or_else(|| zerostack_client_sdk::error::Error::InvalidArgs(format!("no {id}")))
     }
 
-    fn list(&self) -> zerostack_client_sdk::Result<Vec<SessionRecord>> {
+    fn list(&self) -> zerostack_client_sdk::error::Result<Vec<SessionRecord>> {
         Ok(self.0.clone())
     }
 }
@@ -95,7 +98,7 @@ async fn async_loop_accepts_an_async_check() {
     let dir = support::temp_dir();
     let binary = support::stub_with_version(dir.path(), "async-check", "echo ok");
     let command = cmd(&binary, dir.path(), "async-check");
-    let agent = zerostack_client_sdk::AsyncAgent::new(&command)
+    let agent = zerostack_client_sdk::asynchronous::AsyncAgent::new(&command)
         .with_name("async-check")
         .with_options(RunOptions::default().session_timeout(Duration::from_millis(50)));
     let outcome = AsyncLoop::new_async(agent, |attempt| async move {
@@ -132,7 +135,7 @@ async fn async_agent_uses_its_custom_session_store_for_correlation() {
         .permission(PermissionMode::ReadOnly)
         .data_dir(dir.path().join("data"))
         .session("sess-1");
-    let agent = zerostack_client_sdk::AsyncAgent::new(&command)
+    let agent = zerostack_client_sdk::asynchronous::AsyncAgent::new(&command)
         .with_name("async-store")
         .with_session_store(store)
         .without_checkpoints()

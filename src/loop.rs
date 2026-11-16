@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{Agent, AgentCheckpoint, AgentCheckpointStatus, AgentOutput};
 use crate::instance::InstanceId;
 use crate::sessions::SessionRecord;
-use crate::{Command, Error, Fleet, Result};
+use crate::command::Command;
+use crate::error::{Error, Result};
+use crate::fleet::Fleet;
 
 /// Settings for one checkpointed [`Loop`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

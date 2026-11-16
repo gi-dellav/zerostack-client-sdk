@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, OnceLock};
 
-use crate::{Command, Error, Result};
+use crate::command::Command;
+use crate::error::{Error, Result};
 
 /// Environment variable that overrides executable discovery.
 pub const ENV_BIN: &str = "ZS_BIN";

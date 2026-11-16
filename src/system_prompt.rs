@@ -11,7 +11,7 @@ use std::fmt;
 /// ID of the system prompt to load for a run.
 ///
 /// Pass this to [`Command::system_prompt`](crate::Command::system_prompt) or
-/// [`Agent::with_system_prompt`](crate::Agent::with_system_prompt). The variant
+/// [`Agent::with_system_prompt`](crate::agent::Agent::with_system_prompt). The variant
 /// is only a typed spelling of the ID that zerostack receives (`code`, `ask`,
 /// `plan`, and so on, or an arbitrary user prompt ID).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

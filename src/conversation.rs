@@ -7,7 +7,9 @@
 
 use crate::instance::InstanceId;
 use crate::sessions::{SessionRecord, SessionStore};
-use crate::{Command, Error, Result, Run, RunOptions, SessionOutput};
+use crate::command::Command;
+use crate::error::{Error, Result};
+use crate::run::{Run, RunOptions, SessionOutput};
 
 /// A stateful conversation backed by zerostack sessions.
 ///
@@ -18,7 +20,7 @@ use crate::{Command, Error, Result, Run, RunOptions, SessionOutput};
 /// The base command must not set `--no-session`: without a session file there
 /// is no history to resume, so [`Conversation::new`], [`Conversation::with_name`],
 /// and [`Conversation::resume`] reject such commands with
-/// [`crate::Error::InvalidArgs`].
+/// [`crate::error::Error::InvalidArgs`].
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Conversation {
     command: Command,
@@ -203,7 +205,7 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Mode;
+    use crate::command::Mode;
 
     #[test]
     fn conversation_serde_roundtrips() {

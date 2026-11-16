@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-use zerostack_client_sdk::Error;
+use zerostack_client_sdk::error::Error;
 use zerostack_client_sdk::status::{InstanceState, Signal, StatusListener};
 
 mod support;
@@ -115,7 +115,7 @@ fn binding_refuses_a_regular_file() {
 
     let err = StatusListener::bind(&path).unwrap_err();
     assert!(
-        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        matches!(err, zerostack_client_sdk::error::Error::InvalidArgs(_)),
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
@@ -129,7 +129,7 @@ fn binding_refuses_a_live_socket() {
 
     let err = StatusListener::bind(&path).unwrap_err();
     assert!(
-        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        matches!(err, zerostack_client_sdk::error::Error::InvalidArgs(_)),
         "{err}"
     );
 
@@ -149,7 +149,7 @@ fn binding_refuses_a_symlink() {
 
     let err = StatusListener::bind(&path).unwrap_err();
     assert!(
-        matches!(err, zerostack_client_sdk::Error::InvalidArgs(_)),
+        matches!(err, zerostack_client_sdk::error::Error::InvalidArgs(_)),
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
@@ -248,7 +248,7 @@ fn wait_for_state_wakes_when_the_signal_arrives() {
         .wait_for_state(InstanceState::Idle, Some(Duration::from_millis(25)))
         .unwrap_err();
     assert!(
-        matches!(err, zerostack_client_sdk::Error::Timeout(_)),
+        matches!(err, zerostack_client_sdk::error::Error::Timeout(_)),
         "{err}"
     );
 }

@@ -3,7 +3,9 @@
 use super::{AsyncRun, AsyncSessionStore};
 use crate::instance::InstanceId;
 use crate::sessions::SessionRecord;
-use crate::{Command, Error, Result, RunOptions, SessionOutput};
+use crate::command::Command;
+use crate::error::{Error, Result};
+use crate::run::{RunOptions, SessionOutput};
 
 /// A stateful async conversation backed by zerostack sessions.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -177,7 +179,7 @@ impl AsyncConversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Mode;
+    use crate::command::Mode;
 
     #[test]
     fn async_conversation_serde_roundtrips() {

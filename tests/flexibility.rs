@@ -14,9 +14,14 @@ use zerostack_client_sdk::binary::Capabilities;
 use zerostack_client_sdk::instance::{Capture, Instance, SpawnHook, SpawnOptions, StdinMode};
 use zerostack_client_sdk::r#loop::{Loop, LoopFailure, LoopOptions};
 use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
-use zerostack_client_sdk::{
-    Agent, Binary, Command, Fleet, PermissionMode, Preflight, Run, RunOptions,
-};
+use zerostack_client_sdk::agent::Agent;
+use zerostack_client_sdk::Binary;
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::fleet::Fleet;
+use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::binary::Preflight;
+use zerostack_client_sdk::run::Run;
+use zerostack_client_sdk::run::RunOptions;
 
 fn cmd(binary: &Binary, body: &str, dir: &std::path::Path, name: &str) -> Command {
     let _ = body;
@@ -223,15 +228,15 @@ impl std::fmt::Debug for MemorySessions {
 }
 
 impl SessionSource for MemorySessions {
-    fn load(&self, id: &str) -> zerostack_client_sdk::Result<SessionRecord> {
+    fn load(&self, id: &str) -> zerostack_client_sdk::error::Result<SessionRecord> {
         self.records
             .iter()
             .find(|record| record.id == id)
             .cloned()
-            .ok_or_else(|| zerostack_client_sdk::Error::InvalidArgs(format!("no {id}")))
+            .ok_or_else(|| zerostack_client_sdk::error::Error::InvalidArgs(format!("no {id}")))
     }
 
-    fn list(&self) -> zerostack_client_sdk::Result<Vec<SessionRecord>> {
+    fn list(&self) -> zerostack_client_sdk::error::Result<Vec<SessionRecord>> {
         Ok(self.records.clone())
     }
 }
@@ -270,26 +275,26 @@ struct MemoryCheckpoints {
 }
 
 impl CheckpointStore for MemoryCheckpoints {
-    fn save(&self, checkpoint: &AgentCheckpoint) -> zerostack_client_sdk::Result<()> {
+    fn save(&self, checkpoint: &AgentCheckpoint) -> zerostack_client_sdk::error::Result<()> {
         self.checkpoints.lock().unwrap().push(checkpoint.clone());
         Ok(())
     }
 
-    fn load(&self, id: &str) -> zerostack_client_sdk::Result<AgentCheckpoint> {
+    fn load(&self, id: &str) -> zerostack_client_sdk::error::Result<AgentCheckpoint> {
         self.checkpoints
             .lock()
             .unwrap()
             .iter()
             .find(|checkpoint| checkpoint.id == id)
             .cloned()
-            .ok_or_else(|| zerostack_client_sdk::Error::InvalidArgs(format!("no {id}")))
+            .ok_or_else(|| zerostack_client_sdk::error::Error::InvalidArgs(format!("no {id}")))
     }
 
-    fn history(&self) -> zerostack_client_sdk::Result<Vec<AgentCheckpoint>> {
+    fn history(&self) -> zerostack_client_sdk::error::Result<Vec<AgentCheckpoint>> {
         Ok(self.checkpoints.lock().unwrap().clone())
     }
 
-    fn delete(&self, id: &str) -> zerostack_client_sdk::Result<()> {
+    fn delete(&self, id: &str) -> zerostack_client_sdk::error::Result<()> {
         self.checkpoints
             .lock()
             .unwrap()
@@ -297,7 +302,7 @@ impl CheckpointStore for MemoryCheckpoints {
         Ok(())
     }
 
-    fn clear(&self) -> zerostack_client_sdk::Result<()> {
+    fn clear(&self) -> zerostack_client_sdk::error::Result<()> {
         self.checkpoints.lock().unwrap().clear();
         Ok(())
     }
@@ -399,7 +404,7 @@ fn fallible_loop_checks_report_errors_as_outcomes() {
         .with_name("fallible")
         .with_options(RunOptions::default().session_timeout(Duration::from_millis(50)));
     let outcome = Loop::try_new(agent, |_| {
-        Err(zerostack_client_sdk::Error::InvalidArgs(
+        Err(zerostack_client_sdk::error::Error::InvalidArgs(
             "check broke".into(),
         ))
     })

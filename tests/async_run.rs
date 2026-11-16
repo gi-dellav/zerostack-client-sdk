@@ -9,9 +9,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use zerostack_client_sdk::sessions::{SessionRecord, SessionSource, SessionStore};
-use zerostack_client_sdk::{
-    AsyncConversation, AsyncRun, Command, Error, PermissionMode, RunOptions,
-};
+use zerostack_client_sdk::asynchronous::AsyncConversation;
+use zerostack_client_sdk::asynchronous::AsyncRun;
+use zerostack_client_sdk::Command;
+use zerostack_client_sdk::error::Error;
+use zerostack_client_sdk::PermissionMode;
+use zerostack_client_sdk::run::RunOptions;
 
 fn stub_command(dir: &std::path::Path, body: &str) -> Command {
     let binary = support::stub_with_version(dir, "zerostack", body);
@@ -198,12 +201,12 @@ struct CountingSessions {
 }
 
 impl SessionSource for CountingSessions {
-    fn load(&self, id: &str) -> zerostack_client_sdk::Result<SessionRecord> {
+    fn load(&self, id: &str) -> zerostack_client_sdk::error::Result<SessionRecord> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.load(id)
     }
 
-    fn list(&self) -> zerostack_client_sdk::Result<Vec<SessionRecord>> {
+    fn list(&self) -> zerostack_client_sdk::error::Result<Vec<SessionRecord>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list()
     }

@@ -21,7 +21,8 @@ use crate::instance::{
 };
 use crate::status::{InstanceState, Signal};
 use crate::sync::lock as lock_mutex;
-use crate::{Command, Error, Result};
+use crate::command::Command;
+use crate::error::{Error, Result};
 
 /// A running (or finished) zerostack process driven by Tokio.
 ///

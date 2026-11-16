@@ -12,7 +12,9 @@ use crate::instance::{InstanceId, Output, SpawnOptions};
 use crate::run::PrintOutput;
 use crate::sessions::SessionRecord;
 use crate::status::{InstanceState, Signal};
-use crate::{Command, Error, Result, SessionOutput};
+use crate::command::Command;
+use crate::error::{Error, Result};
+use crate::run::SessionOutput;
 
 const EVENT_QUEUE: usize = 1024;
 
@@ -280,7 +282,7 @@ impl AsyncFleet {
         output
     }
 
-    /// Run one raw attempt through the fleet for an [`crate::AsyncLoop`].
+    /// Run one raw attempt through the fleet for an [`crate::asynchronous::AsyncLoop`].
     pub(crate) async fn run_agent_attempt(
         &mut self,
         agent: &AsyncAgent,
