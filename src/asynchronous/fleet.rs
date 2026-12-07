@@ -98,6 +98,7 @@ impl AsyncFleet {
         let mut opts = SpawnOptions {
             capture: self.opts.capture.clone(),
             termination_grace: self.opts.termination_grace,
+            preflight: self.opts.preflight,
             session_name: Some(id.to_string()),
             ..SpawnOptions::default()
         };

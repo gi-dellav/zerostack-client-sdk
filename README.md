@@ -97,6 +97,33 @@ println!("{session:?}");
 # }
 ```
 
+## Examples
+
+The `examples/` directory follows one fictional release assistant ("Shipshape") across the
+different supervision layers. Every example writes its sandbox under
+`target/zerostack-examples/`, resolves `ZS_BIN` and then `zerostack` on `PATH`, and needs a
+configured provider.
+
+| Example | Workflow |
+| --- | --- |
+| `agent` | checkpointed review, session continuation, per-turn usage and checkpoint history |
+| `conversation` | multi-turn support session resumed later by name |
+| `fleet` | bounded fan-out, merged status events, per-instance output, eviction |
+| `instance` | live output streaming, early termination, process accounting |
+| `loop` | retry until a Rust check passes, adaptive prompts, backoff |
+| `status` | live status-signal state tracking and the documented transition replay |
+| `async_workflow` | concurrent async agents and a two-turn async conversation |
+
+```sh
+cargo run --example agent
+cargo run --example conversation
+cargo run --example fleet
+cargo run --example instance
+cargo run --example loop
+cargo run --example status
+cargo run --features async --example async_workflow
+```
+
 ## Async API
 
 Enable the optional feature for a native-Tokio supervision layer:

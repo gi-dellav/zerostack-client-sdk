@@ -550,6 +550,18 @@ mod tests {
     }
 
     #[test]
+    fn tail_only_truncates_past_the_limit() {
+        let at_limit = "a".repeat(2000);
+        assert_eq!(tail(&at_limit), at_limit);
+        assert_eq!(tail(&format!("{at_limit}\n")), at_limit);
+
+        let over = "a".repeat(2001);
+        let tailed = tail(&over);
+        assert_eq!(tailed.len(), 2000);
+        assert_eq!(tailed, "a".repeat(2000));
+    }
+
+    #[test]
     fn from_parts_preserves_truncation() {
         let output = PrintOutput::from_parts(
             crate::instance::ExitStatus {

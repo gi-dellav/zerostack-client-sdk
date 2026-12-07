@@ -1410,6 +1410,22 @@ mod tests {
     }
 
     #[test]
+    fn read_capped_with_a_zero_cap_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.txt");
+        std::fs::write(&path, "abcdef").unwrap();
+        assert_eq!(read_capped(&path, 0), (String::new(), true));
+    }
+
+    #[test]
+    fn utf8_decoder_returns_nothing_for_empty_input() {
+        let mut pending = Vec::new();
+        assert_eq!(decode_utf8(&mut pending, false), None);
+        assert_eq!(decode_utf8(&mut pending, true), None);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn read_capped_limits_and_flags_large_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("output.txt");

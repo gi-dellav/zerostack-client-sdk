@@ -176,8 +176,7 @@ impl AsyncSessionStore {
             }
         }
         found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        found.dedup_by(|a, b| a.id == b.id);
-        Ok(found)
+        Ok(crate::sessions::dedup_by_id(found))
     }
 
     /// Resolve exactly one session by id prefix or name.

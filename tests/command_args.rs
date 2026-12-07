@@ -214,6 +214,15 @@ fn warnings_flag_no_op_combinations() {
         .sandbox(true)
         .sandbox_network(true);
     assert!(cmd.warnings().is_empty(), "{:?}", cmd.warnings());
+
+    let cmd = Command::from_binary(&binary).print().wt_auto_merge();
+    assert_eq!(cmd.warnings().len(), 1, "{:?}", cmd.warnings());
+
+    let cmd = Command::from_binary(&binary)
+        .print()
+        .parallel()
+        .wt_auto_merge();
+    assert!(cmd.warnings().is_empty(), "{:?}", cmd.warnings());
 }
 
 #[test]

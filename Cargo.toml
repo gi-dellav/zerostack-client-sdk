@@ -36,5 +36,9 @@ proptest = "1"
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
+[[example]]
+name = "async_workflow"
+required-features = ["async"]
+
 [package.metadata.docs.rs]
 all-features = true

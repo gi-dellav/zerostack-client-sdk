@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use zerostack_client_sdk::Command;
 use zerostack_client_sdk::asynchronous::AsyncFleet;
+use zerostack_client_sdk::binary::Preflight;
 use zerostack_client_sdk::error::Error;
 use zerostack_client_sdk::status::{InstanceState, Signal};
 
@@ -50,6 +51,38 @@ async fn wait_all_reports_every_instance() {
     assert!(codes.contains(&Some(7)), "{codes:?}");
 
     fleet.kill_all().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_preflight_option_reaches_every_spawn() {
+    let dir = support::temp_dir();
+    // A stub that can never pass a full preflight: it reports neither a
+    // parseable version nor any flag.
+    let binary = support::stub(dir.path(), "no-probe", "echo ran");
+    let command = Command::from_binary(&binary).print().message("go");
+
+    let mut strict = AsyncFleet::new(support::fleet_options(|opts| {
+        opts.status_dir = None;
+        opts.preflight = Preflight::Full;
+    }));
+    let error = strict.spawn(&command).await.unwrap_err();
+    assert!(error.to_string().contains("version"), "{error}");
+    assert!(strict.is_empty(), "a refused spawn must not be tracked");
+
+    let mut relaxed = AsyncFleet::new(support::fleet_options(|opts| {
+        opts.status_dir = None;
+        opts.preflight = Preflight::Off;
+    }));
+    let id = relaxed.spawn(&command).await.unwrap();
+    let snapshots = relaxed
+        .wait_all(Some(Duration::from_secs(20)))
+        .await
+        .unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].id, id);
+    assert!(snapshots[0].exit.unwrap().success);
+    let output = relaxed.output(&id).await.expect("tracked output");
+    assert_eq!(output.text(), "ran");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

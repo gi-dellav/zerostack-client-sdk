@@ -661,8 +661,7 @@ impl SessionStore {
                 })
                 .collect();
             found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-            found.dedup_by(|a, b| a.id == b.id);
-            return Ok(found);
+            return Ok(dedup_by_id(found));
         }
         let mut found: Vec<SessionRecord> = self
             .session_files()?
@@ -677,8 +676,7 @@ impl SessionStore {
             })
             .collect();
         found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        found.dedup_by(|a, b| a.id == b.id);
-        Ok(found)
+        Ok(dedup_by_id(found))
     }
 
     /// Resolve exactly one session by id prefix or name.
@@ -845,6 +843,20 @@ impl SessionStore {
         };
         parse_session_lossy(path, &json)
     }
+}
+
+/// Keep the first (newest) record per id.
+///
+/// A source can return the same id twice, and those copies are not
+/// necessarily adjacent after sorting by `updated_at`, so `Vec::dedup_by`
+/// would miss them and make [`SessionStore::resolve`] report a false
+/// ambiguity.
+pub(crate) fn dedup_by_id(sessions: Vec<SessionRecord>) -> Vec<SessionRecord> {
+    let mut seen = std::collections::HashSet::new();
+    sessions
+        .into_iter()
+        .filter(|session| seen.insert(session.id.clone()))
+        .collect()
 }
 
 pub(crate) fn parse_session(path: &Path, json: &str) -> Result<SessionRecord> {
@@ -1294,6 +1306,79 @@ mod tests {
         fn list(&self) -> Result<Vec<SessionRecord>> {
             Ok(self.0.clone())
         }
+    }
+
+    #[test]
+    fn duplicate_ids_from_a_source_resolve_unambiguously() {
+        // A source may return the same id twice, and the copies are not
+        // necessarily adjacent after sorting by `updated_at`, so dedup must
+        // not rely on adjacency.
+        let older = SessionRecord {
+            id: "same".into(),
+            name: "target".into(),
+            updated_at: "2024-01-01T00:00:00+00:00".into(),
+            ..SessionRecord::default()
+        };
+        let newer = SessionRecord {
+            updated_at: "2025-01-01T00:00:00+00:00".into(),
+            ..older.clone()
+        };
+        // Interleave an unrelated record so the duplicates are not neighbours.
+        let other = SessionRecord {
+            id: "zzz".into(),
+            name: "target".into(),
+            updated_at: "2024-06-01T00:00:00+00:00".into(),
+            ..SessionRecord::default()
+        };
+        let store = SessionStore::with_source(
+            "/unused",
+            Arc::new(StaticSource(vec![older, other, newer.clone()])),
+        );
+
+        let found = store.find_by_prefix("target").unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["same", "zzz"],
+            "a repeated id must be collapsed even when the copies are not adjacent"
+        );
+        assert_eq!(found[0].updated_at, newer.updated_at);
+    }
+
+    #[test]
+    fn duplicate_ids_in_two_files_are_collapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_session_file(&sessions, "aaa", "same", "2024-01-01T00:00:00Z");
+        write_session_file(&sessions, "bbb", "same", "2025-01-01T00:00:00Z");
+        // A different session that sorts between the two copies.
+        write_session_file(&sessions, "ccc", "zzz", "2024-06-01T00:00:00Z");
+        let store = SessionStore::from_sessions_dir(&sessions);
+
+        let found = store.find_by_prefix("target").unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["same", "zzz"],
+            "a repeated id must be collapsed even when the copies are not adjacent"
+        );
+        assert_eq!(
+            found[0].updated_at, "2025-01-01T00:00:00Z",
+            "the newest copy wins"
+        );
+    }
+
+    fn write_session_file(dir: &Path, file: &str, id: &str, updated_at: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{file}.json")),
+            format!(r#"{{"id":"{id}","name":"target","updated_at":"{updated_at}"}}"#),
+        )
+        .unwrap();
     }
 
     #[test]

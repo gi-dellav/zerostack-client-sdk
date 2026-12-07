@@ -1082,7 +1082,9 @@ impl Command {
     /// explicit session also drops `--continue`, because the two select
     /// different continuation targets.
     pub fn session(mut self, id_prefix: impl AsRef<OsStr>) -> Self {
-        self.drop_continue();
+        // `--session` and `--continue` select different continuation targets,
+        // so a later call replaces the earlier one in either order.
+        self = self.remove_flag("--continue");
         let value = id_prefix.as_ref().to_os_string();
         if let Some(index) = self.session_index
             && let Some(arg) = self.args.get_mut(index)
@@ -1093,24 +1095,6 @@ impl Command {
         self = self.value("--session", value);
         self.session_index = Some(self.args.len() - 1);
         self
-    }
-
-    fn drop_continue(&mut self) {
-        let mut index = 0;
-        while index < self.args.len() {
-            if self.args[index].kind == ArgKind::Flag
-                && self.args[index].text == OsStr::new("--continue")
-            {
-                self.args.remove(index);
-                adjust_index(&mut self.permission_index, index);
-                adjust_index(&mut self.name_index, index);
-                adjust_index(&mut self.session_index, index);
-                adjust_index(&mut self.status_socket_index, index);
-                adjust_index(&mut self.tools_value, index);
-            } else {
-                index += 1;
-            }
-        }
     }
 
     /// The `--session` value currently configured, if any.
@@ -1130,9 +1114,10 @@ impl Command {
 
     /// Continue the most recently updated session (`-c/--continue`).
     ///
-    /// Mutually exclusive with [`Command::session`]; setting a session drops
-    /// this flag.
-    pub fn continue_last(self) -> Self {
+    /// Mutually exclusive with [`Command::session`], which selects a different
+    /// continuation target: the later of the two calls wins.
+    pub fn continue_last(mut self) -> Self {
+        self = self.remove_flag("--session");
         self.flag("--continue")
     }
 
@@ -2017,6 +2002,37 @@ mod tests {
     }
 
     #[test]
+    fn continuing_drops_an_explicit_session() {
+        // The two continuation flags are single-select in both orders; the
+        // later call wins.
+        let c = cmd().print().name("n").session("abc").continue_last();
+        assert!(c.has_flag("--continue"));
+        assert_eq!(c.session_value(), None);
+        assert_eq!(c.name_value(), Some(OsStr::new("n")));
+        let argv = c.redacted_argv();
+        assert!(argv.iter().any(|arg| arg == "--continue"), "{argv:?}");
+        assert!(
+            !argv.iter().any(|arg| arg.starts_with("--session")),
+            "{argv:?}"
+        );
+        assert!(argv.contains(&"--name=n".to_string()), "{argv:?}");
+        c.validate().unwrap();
+
+        // Re-selecting a session afterwards leaves exactly one continuation
+        // flag and keeps a single `--session=value` argument.
+        let argv = c.session("xyz").redacted_argv();
+        assert!(!argv.iter().any(|arg| arg == "--continue"), "{argv:?}");
+        assert_eq!(
+            argv.iter()
+                .filter(|arg| arg.starts_with("--session"))
+                .count(),
+            1,
+            "{argv:?}"
+        );
+        assert!(argv.contains(&"--session=xyz".to_string()), "{argv:?}");
+    }
+
+    #[test]
     fn name_and_session_are_single_valued() {
         let c = cmd()
             .print()
@@ -2208,6 +2224,14 @@ mod tests {
         assert!(!command.has_flag("--sandbox"));
         assert!(command.has_flag("--custom"));
         assert!(!command.has_flag("--cus"));
+
+        // The optional-value form is removed by its flag name, not its token.
+        let without = command.remove_flag("--sandbox-network");
+        assert!(!without.has_flag("--sandbox-network"));
+        assert_eq!(
+            without.redacted_argv(),
+            ["/usr/bin/zerostack", "--print", "--custom=x"]
+        );
     }
 
     #[test]

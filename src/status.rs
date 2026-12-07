@@ -463,6 +463,21 @@ mod tests {
     }
 
     #[test]
+    fn empty_payloads_are_kept_verbatim() {
+        assert_eq!(Signal::parse("blocked:"), Signal::Blocked(String::new()));
+        assert_eq!(Signal::parse("state:"), Signal::State(String::new()));
+        assert_eq!(Signal::Blocked(String::new()).as_wire(), "blocked:");
+        assert_eq!(
+            apply(InstanceState::Idle, &Signal::Blocked(String::new())),
+            InstanceState::WaitingPermission
+        );
+        assert_eq!(
+            apply(InstanceState::Working, &Signal::State(String::new())),
+            InstanceState::Working
+        );
+    }
+
+    #[test]
     fn wire_roundtrip() {
         for s in [
             Signal::Start,
