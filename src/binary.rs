@@ -54,7 +54,7 @@ pub enum Preflight {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct Capabilities {
-    /// Version string as printed by `--version` (`1.8.5`), when readable.
+    /// Version string as printed by `--version` (`1.8.7`), when readable.
     pub version: Option<String>,
     /// Every long flag the binary accepted in `--help`.
     pub flags: BTreeSet<String>,

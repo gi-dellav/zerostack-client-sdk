@@ -807,6 +807,21 @@ impl Command {
         self.value("--load-prompt", name.as_ref().to_os_string())
     }
 
+    /// Run with no system prompt at all (`--no-system-prompt`).
+    ///
+    /// The context still picks up `AGENTS.md`; only the prompt file (the
+    /// default `code.md`, any [`Command::system_prompt`] selection, and the
+    /// `%%mode=...` directive it carries) is skipped. Requires zerostack
+    /// 1.8.7+; [preflight](Command::check) rejects older binaries.
+    ///
+    /// Mutually exclusive with [`Command::system_prompt`] and
+    /// [`Command::prompt_mode`]: zerostack refuses to parse the two flags
+    /// together, and [`Command::validate`] rejects the combination up front.
+    /// Call `remove_flag("--load-prompt")` to switch from one to the other.
+    pub fn no_system_prompt(self) -> Self {
+        self.flag("--no-system-prompt")
+    }
+
     /// Add a prompts directory (`--prompts-dir <PATH>`), repeatable.
     ///
     /// Each `.md` file in the directory becomes a prompt whose ID is the file
@@ -1514,6 +1529,11 @@ impl Command {
                 "`--wt-force` only applies to `--worktree`/`--parallel`".into(),
             ));
         }
+        if self.has_flag("--no-system-prompt") && self.has_flag("--load-prompt") {
+            return Err(Error::InvalidArgs(
+                "`--no-system-prompt` and `--load-prompt` are mutually exclusive".into(),
+            ));
+        }
         if self.custom_mode.is_none() && self.mode == Mode::Interactive {
             return Err(Error::InvalidArgs(
                 "interactive mode needs a terminal; the SDK drives `--print` and `--loop` only"
@@ -1635,6 +1655,16 @@ impl Command {
         self.validate()?;
         if let Some(minimum) = min_version {
             capabilities.ensure_min_version_at_least(minimum)?;
+        }
+        // Flags introduced after `MIN_ZEROSTACK_VERSION` need a newer release;
+        // only enforced while a minimum version is enforced at all, so
+        // `Binary::without_version_check` stays an escape hatch.
+        if min_version.is_some() {
+            for (flag, minimum) in version_flags() {
+                if self.has_flag(flag) {
+                    capabilities.ensure_min_version_at_least(minimum)?;
+                }
+            }
         }
         if policy == Preflight::Full {
             for (flag, feature) in feature_flags() {
@@ -1906,6 +1936,12 @@ pub fn provider_api_key_env(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// CLI flag -> oldest zerostack release that accepts it, for flags added after
+/// [`MIN_ZEROSTACK_VERSION`](crate::binary::MIN_ZEROSTACK_VERSION).
+fn version_flags() -> &'static [(&'static str, &'static str)] {
+    &[("--no-system-prompt", "1.8.7")]
+}
+
 /// CLI flag -> Cargo feature that must be compiled into the binary.
 fn feature_flags() -> &'static [(&'static str, &'static str)] {
     &[
@@ -2088,6 +2124,7 @@ mod tests {
             (SystemPrompt::Ask, "ask"),
             (SystemPrompt::Plan, "plan"),
             (SystemPrompt::ReviewSecurity, "review-security"),
+            (SystemPrompt::Tutor, "tutor"),
             (SystemPrompt::Generic("mine".into()), "mine"),
         ] {
             let c = cmd().print().system_prompt(prompt);

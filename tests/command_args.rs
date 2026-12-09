@@ -429,3 +429,48 @@ fn unknown_providers_leave_the_command_unchanged() {
             .redacted_argv()
     );
 }
+
+#[test]
+fn no_system_prompt_renders_and_rejects_a_prompt_selection() {
+    let cmd = Command::from_program("/usr/bin/zerostack")
+        .print()
+        .no_system_prompt();
+    assert!(
+        cmd.redacted_argv()
+            .contains(&"--no-system-prompt".to_string())
+    );
+
+    let err = Command::from_program("/usr/bin/zerostack")
+        .print()
+        .prompt_mode("ask")
+        .no_system_prompt()
+        .validate()
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgs(_)), "{err}");
+
+    // Dropping the prompt selection makes the pair legal again.
+    Command::from_program("/usr/bin/zerostack")
+        .print()
+        .prompt_mode("ask")
+        .no_system_prompt()
+        .remove_flag("--load-prompt")
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn flags_newer_than_the_minimum_version_are_version_gated() {
+    let dir = support::temp_dir();
+    let help = support::help_text(&["--print", "--no-system-prompt"]);
+    let newer =
+        support::stub_with_help_version(dir.path(), "zerostack-new", &help, "exit 0", "1.8.7");
+    let older =
+        support::stub_with_help_version(dir.path(), "zerostack-older", &help, "exit 0", "1.8.6");
+
+    let cmd = Command::from_binary(&newer).print().no_system_prompt();
+    cmd.check(&newer).unwrap();
+
+    let err = cmd.check(&older).unwrap_err();
+    assert!(matches!(err, Error::Unsupported { .. }), "{err}");
+    assert!(err.to_string().contains("1.8.7"), "{err}");
+}

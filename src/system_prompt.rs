@@ -54,6 +54,9 @@ pub enum SystemPrompt {
     /// Refine code for clarity and consistency (`simplify.md`) while
     /// preserving behavior.
     Simplify,
+    /// Teach a topic by asking questions (`tutor.md`), read-only and without
+    /// lecturing.
+    Tutor,
     /// Act as a proactive office assistant (`work.md`) for reports, workflows,
     /// and local document tasks.
     Work,
@@ -87,6 +90,7 @@ impl SystemPrompt {
             SystemPrompt::Review => "review",
             SystemPrompt::ReviewSecurity => "review-security",
             SystemPrompt::Simplify => "simplify",
+            SystemPrompt::Tutor => "tutor",
             SystemPrompt::Work => "work",
             SystemPrompt::WritePrompt => "write-prompt",
             SystemPrompt::WriteText => "write-text",
@@ -122,6 +126,7 @@ impl From<String> for SystemPrompt {
             "review" => SystemPrompt::Review,
             "review-security" => SystemPrompt::ReviewSecurity,
             "simplify" => SystemPrompt::Simplify,
+            "tutor" => SystemPrompt::Tutor,
             "work" => SystemPrompt::Work,
             "write-prompt" => SystemPrompt::WritePrompt,
             "write-text" => SystemPrompt::WriteText,
@@ -184,6 +189,7 @@ mod tests {
             SystemPrompt::Review,
             SystemPrompt::ReviewSecurity,
             SystemPrompt::Simplify,
+            SystemPrompt::Tutor,
             SystemPrompt::Work,
             SystemPrompt::WritePrompt,
             SystemPrompt::WriteText,

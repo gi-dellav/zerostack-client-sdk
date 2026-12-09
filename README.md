@@ -43,9 +43,10 @@ with I/O and time drivers (`#[tokio::main]` or `enable_all()`).
 
 ## Compatibility
 
-Requires **zerostack >= 1.8.0** (tested against 1.8.5). Spawning probes the binary and preflights
+Requires **zerostack >= 1.8.0** (tested against 1.8.7). Spawning probes the binary and preflights
 every feature-gated flag in the command, failing before spawn with a rebuild hint rather than an
-opaque clap error. Tune with `Preflight::{Full, VersionOnly, Off}` on `SpawnOptions`/`RunOptions`/
+opaque clap error. Flags newer than the minimum (`--no-system-prompt`, zerostack 1.8.7+) are
+version-gated the same way. Tune with `Preflight::{Full, VersionOnly, Off}` on `SpawnOptions`/`RunOptions`/
 `FleetOptions`, or call `Command::check` manually. `Command::new(true)` runs the upstream installer
 when nothing is found; `Command::new(false)`/`Command::discover()` return `Error::BinaryNotFound`.
 
